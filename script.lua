@@ -45,6 +45,7 @@ function state:Stop()
     self.stopped = true
     self.version = self.version + 1
     self.selectedSnapshot = nil
+    if self.clearPreview then self.clearPreview() end
     self:ClearAvatar()
     for _, c in ipairs(self.connections) do c:Disconnect() end
     if self.gui then self.gui:Destroy() end
@@ -319,6 +320,7 @@ local function loadAvatar(target)
     state.version = state.version + 1
     local version = state.version
     state.selectedSnapshot = nil
+    favoriteButton.Text = "Favorite +"
     state:ClearAvatar()
     setStatus(type(target) == "table" and "Loading saved avatar..." or "Loading @" .. target .. "...")
     local model, description
@@ -829,7 +831,8 @@ end)
 
 -- Shared modal for animation choices, avatar history, favorites, and 3D preview.
 local modal = create("Frame", {
-    Size = UDim2.new(0.88, 0, 0.76, 0), Position = UDim2.new(0.06, 0, 0.12, 0),
+    Size = UDim2.new(0.88, 0, 0.76, 0), Position = UDim2.fromScale(0.5, 0.5),
+    AnchorPoint = Vector2.new(0.5, 0.5),
     BackgroundColor3 = Color3.fromRGB(24, 25, 32), BorderSizePixel = 0,
     Visible = false, ZIndex = 20
 }, gui)
@@ -876,6 +879,7 @@ local function clearPreview()
     world:ClearAllChildren()
     focus, distance, previewDrag = nil, nil, nil
 end
+state.clearPreview = clearPreview
 local function updateCamera()
     if not focus then return end
     camera.CFrame = CFrame.lookAt(focus + Vector3.new(math.sin(yaw) * distance, distance * 0.12,
@@ -1013,7 +1017,7 @@ connect(previewButton.Activated, function()
             local half = math.rad(camera.FieldOfView / 2)
             distance = math.max(size.Y / 2 / math.tan(half), size.X / 2 / (math.tan(half) * aspect), size.Z / 2) * 1.35 + size.Z / 2
             distance = math.max(3, distance)
-            yaw = 0
+            yaw = math.pi
             updateCamera()
             modalTitle.Text = "3D preview @" .. name
             hint.Text = "Drag to rotate"
@@ -1030,7 +1034,12 @@ connect(previewButton.Activated, function()
         end
     end)
 end)
-connect(gui.Destroying, clearPreview)
+connect(gui.Destroying, function()
+    if not state.stopped then
+        state.gui = nil
+        state:Stop()
+    end
+end)
 
 connect(applyButton.Activated, function() task.spawn(loadAvatar, input.Text) end)
 connect(input.FocusLost, function(enterPressed) if enterPressed then task.spawn(loadAvatar, input.Text) end end)
