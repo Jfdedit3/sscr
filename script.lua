@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.16"
+local VERSION = "0.0.0.0.17"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -2738,14 +2738,23 @@ do
         -- Additional isolated viewports, cancelled and destroyed on dialog close.
         local extraEpoch=0
         local extraFrame,extraConnection
+        local extraCleanup={}
+        local modalLimit=modal:FindFirstChildOfClass("UISizeConstraint")
+        local originalModalSize=modal.Size
+        local originalModalMax=modalLimit and modalLimit.MaxSize
         state.clearExtraPreview=function()
             extraEpoch=extraEpoch+1
             if extraConnection then extraConnection:Disconnect() extraConnection=nil end
+            for _,connection in ipairs(extraCleanup) do connection:Disconnect() end
+            table.clear(extraCleanup)
             if extraFrame then extraFrame:Destroy() extraFrame=nil end
+            modal.Size=originalModalSize
+            if modalLimit and originalModalMax then modalLimit.MaxSize=originalModalMax end
         end
-        local function extraView(parent,pos,size,snap,mode,epoch)
+        local function extraView(parent,pos,size,snap,mode,epoch,controls,index,onPlaying)
             local vp=create("ViewportFrame",{Position=pos,Size=size,BackgroundColor3=palette().bg,
-                Ambient=Color3.fromRGB(180,180,180),LightColor=Color3.new(1,1,1),ZIndex=24},parent)
+                Ambient=Color3.fromRGB(205,205,215),LightColor=Color3.new(1,1,1),
+                LightDirection=Vector3.new(-1,-.65,-1),Active=true,BorderSizePixel=0,ZIndex=24},parent)
             corner(vp)
             local w=create("WorldModel",{},vp)
             local c=create("Camera",{FieldOfView=35},vp)
@@ -2780,9 +2789,15 @@ do
                         if not vp.Parent then return end
                         local aspect=math.max(.25,vp.AbsoluteSize.X/math.max(1,vp.AbsoluteSize.Y))
                         local v=math.rad(c.FieldOfView/2)
-                        local distance=math.max(2,bounds.Magnitude*.55/math.sin(math.min(v,math.atan(math.tan(v)*aspect))))
-                        c.CFrame=CFrame.lookAt(center+Vector3.new(0,0,-distance),center)
+                        local yaw=controls and controls.angles[index] or 0
+                        local zoom=controls and controls.zoom or 1
+                        local horizontal=math.abs(math.cos(yaw))*bounds.X+math.abs(math.sin(yaw))*bounds.Z
+                        local depth=math.abs(math.sin(yaw))*bounds.X+math.abs(math.cos(yaw))*bounds.Z
+                        local distance=(math.max(bounds.Y/(2*math.tan(v)),horizontal/(2*math.tan(v)*aspect))*1.12+depth*.5)/zoom
+                        distance=math.max(depth*.5+.5,distance)
+                        c.CFrame=CFrame.lookAt(center+Vector3.new(math.sin(yaw)*distance,0,-math.cos(yaw)*distance),center)
                     end
+                    if controls then controls.fits[index]=fit end
                     fit()
                     vp:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
                     if mode then
@@ -2795,6 +2810,8 @@ do
                             if epoch==extraEpoch and badge.Parent then
                                 badge.Text=status
                             end
+                        end,function(track,id,source)
+                            if onPlaying and epoch==extraEpoch then onPlaying(id,source) end
                         end)
                     end
                     message.Visible=false
@@ -2803,19 +2820,233 @@ do
                 if model and (not ok or epoch~=extraEpoch or state.stopped) then model:Destroy() end
                 if not ok and epoch==extraEpoch and vp.Parent then message.Text=tostring(err) message.Visible=true log("WARN","EDITOR_PREVIEW",err) end
             end)
+            return vp
+        end
+        local comparisonModes={"idle","walk","run","jump","fall","climb","swim","swimidle","sit"}
+        local scaleKeys={"HeightScale","WidthScale","DepthScale","HeadScale","BodyTypeScale","ProportionScale"}
+        local function animationValue(snap,mode)
+            local p=animationProperties[mode]
+            local raw=snap.AnimationIds and snap.AnimationIds[mode] or (p and snap.Properties[p])
+            local id=tonumber(tostring(raw or ""):match("%d+"))
+            if id and id>0 then return tostring(id) end
+            local fallback=defaults[snap.RigType] and defaults[snap.RigType][mode]
+            return fallback and tostring(fallback) or "-"
+        end
+        local function diffData(left,right)
+            local old,new,rows={},{},{}
+            local added,removed,common=0,0,0
+            for _,e in ipairs(entries(left)) do old[e.kind..":"..e.id]=e end
+            for _,e in ipairs(entries(right)) do new[e.kind..":"..e.id]=e end
+            for key,e in pairs(old) do
+                if new[key] then common=common+1 table.insert(rows,{e=e,status="Common"})
+                else removed=removed+1 table.insert(rows,{e=e,status="Before only"}) end
+            end
+            for key,e in pairs(new) do
+                if not old[key] then added=added+1 table.insert(rows,{e=e,status="After only"}) end
+            end
+            table.sort(rows,function(x,y)
+                if x.status~=y.status then
+                    local rank={["Before only"]=1,["After only"]=2,Common=3}
+                    return rank[x.status]<rank[y.status]
+                end
+                if x.e.kind~=y.e.kind then return x.e.kind<y.e.kind end
+                return x.e.id<y.e.id
+            end)
+            local animChanges,bodyChanges=0,0
+            for _,m in ipairs(comparisonModes) do if animationValue(left,m)~=animationValue(right,m) then animChanges=animChanges+1 end end
+            for _,k in ipairs(scaleKeys) do
+                if math.abs((tonumber(left.Properties[k]) or 0)-(tonumber(right.Properties[k]) or 0))>.0001 then bodyChanges=bodyChanges+1 end
+            end
+            return rows,added,removed,common,animChanges,bodyChanges
+        end
+        local function diffText(left,right)
+            local rows,added,removed,common=diffData(left,right)
+            local lines={"Before: @"..left.Username,"After: @"..right.Username,
+                "Rig: "..left.RigType.." -> "..right.RigType,
+                "Assets: +"..added.." / -"..removed.." / "..common.." common"}
+            for _,r in ipairs(rows) do
+                if r.status~="Common" then table.insert(lines,r.status.." | "..r.e.kind.." | "..r.e.id) end
+            end
+            for _,m in ipairs(comparisonModes) do
+                local x,y=animationValue(left,m),animationValue(right,m)
+                if x~=y then table.insert(lines,m..": "..x.." -> "..y) end
+            end
+            for _,k in ipairs(scaleKeys) do
+                local x,y=left.Properties[k],right.Properties[k]
+                if x~=y then table.insert(lines,k..": "..tostring(x).." -> "..tostring(y)) end
+            end
+            return table.concat(lines,"\n")
         end
         local function previewModal(titleText,left,right,mode)
-            openModal(titleText,false) list.Visible=false
-            extraFrame=create("Frame",{BackgroundTransparency=1,Position=UDim2.fromOffset(12,48),Size=UDim2.new(1,-24,1,-58),ZIndex=23},modal)
-            local epoch=extraEpoch
-            extraView(extraFrame,UDim2.new(),UDim2.new(right and .5 or 1,-4,1,-24),left,mode,epoch)
-            create("TextLabel",{Position=UDim2.new(0,0,1,-24),Size=UDim2.new(right and .5 or 1,0,0,24),BackgroundTransparency=1,
-                Text=right and "Before | @"..left.Username or mode or left.Username,TextColor3=palette().text,ZIndex=24},extraFrame)
-            if right then
-                extraView(extraFrame,UDim2.new(.5,4,0,0),UDim2.new(.5,-4,1,-24),right,nil,epoch)
-                create("TextLabel",{Position=UDim2.new(.5,0,1,-24),Size=UDim2.new(.5,0,0,24),BackgroundTransparency=1,
-                    Text="After | @"..right.Username,TextColor3=palette().text,ZIndex=24},extraFrame)
+            if not right then
+                openModal(titleText,false) list.Visible=false
+                extraFrame=create("Frame",{BackgroundTransparency=1,Position=UDim2.fromOffset(12,48),
+                    Size=UDim2.new(1,-24,1,-58),ZIndex=23},modal)
+                extraView(extraFrame,UDim2.new(),UDim2.new(1,0,1,-24),left,mode,extraEpoch)
+                create("TextLabel",{Position=UDim2.new(0,0,1,-24),Size=UDim2.new(1,0,0,24),BackgroundTransparency=1,
+                    Text="@"..left.Username.." | "..(mode or left.RigType),TextColor3=palette().text,ZIndex=24},extraFrame)
+                return
             end
+            -- Preserve semantic Before/After even when the panes are swapped.
+            local before,after=copySnapshot(left),copySnapshot(right)
+            local selectedTab="Visual"
+            local swapped,changesOnly,animate=false,false,not settings.safeMode
+            local controls={angles={0,0},zoom=1,sync=true,fits={}}
+            local draw
+            local function refreshCameras()
+                for _,fit in pairs(controls.fits) do fit() end
+            end
+            local function label(parent,text,pos,size,color,fontSize)
+                return create("TextLabel",{Position=pos,Size=size,BackgroundTransparency=1,Text=text,
+                    TextColor3=color or palette().text,TextSize=fontSize or 13,Font=Enum.Font.Gotham,
+                    TextWrapped=true,ZIndex=25},parent)
+            end
+            local function action(parent,text,x,y,w,h,callback,accent)
+                local b=btn(parent,text,UDim2.new(x,2,y,0),UDim2.new(w,-4,0,h),accent)
+                b.ZIndex=26 b.TextScaled=true
+                create("UITextSizeConstraint",{MinTextSize=8,MaxTextSize=13},b)
+                b.Activated:Connect(callback)
+                return b
+            end
+            draw=function()
+                openModal("Avatar Comparison",false)
+                list.Visible=false
+                modal.Size=UDim2.fromScale(.94,.90)
+                if modalLimit then modalLimit.MaxSize=Vector2.new(1000,760) end
+                extraFrame=create("Frame",{BackgroundTransparency=1,Position=UDim2.fromOffset(10,44),
+                    Size=UDim2.new(1,-20,1,-52),ZIndex=23},modal)
+                local holder=extraFrame
+                local epoch=extraEpoch
+                controls.fits={}
+                local rows,added,removed,common,animChanges,bodyChanges=diffData(before,after)
+                local tabsFrame=create("Frame",{BackgroundTransparency=1,Size=UDim2.new(1,0,0,32),ZIndex=24},holder)
+                for i,name in ipairs({"Visual","Assets","Animations"}) do
+                    action(tabsFrame,name,(i-1)/3,0,1/3,30,function() selectedTab=name draw() end,selectedTab==name)
+                end
+                local content=create("Frame",{Position=UDim2.fromOffset(0,38),Size=UDim2.new(1,0,1,-126),
+                    BackgroundTransparency=1,ZIndex=24},holder)
+                local footer=create("Frame",{Position=UDim2.new(0,0,1,-84),Size=UDim2.new(1,0,0,84),
+                    BackgroundTransparency=1,ZIndex=24},holder)
+                label(footer,"+"..added.." added  |  -"..removed.." removed  |  "..common.." common  |  "..animChanges.." anim  |  "..bodyChanges.." body",
+                    UDim2.new(),UDim2.new(1,0,0,26),palette().muted,12)
+                local bottom=create("Frame",{Position=UDim2.fromOffset(0,29),Size=UDim2.new(1,0,0,25),BackgroundTransparency=1,ZIndex=24},footer)
+                action(bottom,"Copy diff",0,0,.5,25,function() clipText("Avatar comparison",diffText(before,after)) end)
+                action(bottom,"Apply After",.5,0,.5,25,guard(function()
+                    setDraft(after,false) closeModal() task.spawn(loadAvatar,copySnapshot(after))
+                end),true)
+                local note=label(footer,"Rig: "..before.RigType.." > "..after.RigType.."   |   Before = original / After = target",
+                    UDim2.fromOffset(0,57),UDim2.new(1,0,0,25),palette().muted,11)
+                if selectedTab=="Visual" then
+                    local toolsBar=create("Frame",{Size=UDim2.new(1,0,0,30),BackgroundTransparency=1,ZIndex=24},content)
+                    action(toolsBar,"Swap",0,0,1/6,28,function()
+                        swapped=not swapped
+                        controls.angles[1],controls.angles[2]=controls.angles[2],controls.angles[1]
+                        draw()
+                    end)
+                    local syncButton
+                    syncButton=action(toolsBar,controls.sync and "Sync ON" or "Sync OFF",1/6,0,1/6,28,function()
+                        controls.sync=not controls.sync
+                        if controls.sync then controls.angles[2]=controls.angles[1] refreshCameras() end
+                        syncButton.Text=controls.sync and "Sync ON" or "Sync OFF"
+                    end,controls.sync)
+                    action(toolsBar,"Zoom -",2/6,0,1/6,28,function() controls.zoom=math.max(.65,controls.zoom/1.12) refreshCameras() end)
+                    action(toolsBar,"Zoom +",3/6,0,1/6,28,function() controls.zoom=math.min(1.7,controls.zoom*1.12) refreshCameras() end)
+                    action(toolsBar,"Reset",4/6,0,1/6,28,function()
+                        controls.zoom=1 controls.angles={0,0} refreshCameras()
+                    end)
+                    action(toolsBar,animate and "Idle ON" or "Idle OFF",5/6,0,1/6,28,function()
+                        if settings.safeMode then setStatus("Disable Safe Mode to animate previews.",true) return end
+                        animate=not animate draw()
+                    end,animate)
+                    local cards=create("Frame",{Position=UDim2.fromOffset(0,34),Size=UDim2.new(1,0,1,-34),BackgroundTransparency=1,ZIndex=24},content)
+                    local drag,dragIndex,lastX
+                    for i,snap in ipairs(swapped and {after,before} or {before,after}) do
+                        local isBefore=(i==1 and not swapped) or (i==2 and swapped)
+                        local pane=create("Frame",{Position=UDim2.new((i-1)*.5,3,0,0),
+                            Size=UDim2.new(.5,-6,1,0),BackgroundColor3=palette().panel,BorderSizePixel=0,ZIndex=24},cards)
+                        corner(pane)
+                        label(pane,(isBefore and "BEFORE" or "AFTER").."  @"..snap.Username,UDim2.fromOffset(3,0),
+                            UDim2.new(1,-6,0,26),isBefore and palette().muted or palette().accent,13)
+                        local info=label(pane,snap.RigType.." | "..#entries(snap).." assets\nIdle ID: "..animationValue(snap,"idle"),
+                            UDim2.new(0,3,1,-44),UDim2.new(1,-6,0,44),palette().text,11)
+                        local vp=extraView(pane,UDim2.fromOffset(4,27),UDim2.new(1,-8,1,-73),snap,animate and "idle" or nil,epoch,controls,i,function(id)
+                            if info.Parent then info.Text=snap.RigType.." | "..#entries(snap).." assets\nPlaying Idle: "..id end
+                        end)
+                        vp.InputBegan:Connect(function(e)
+                            if e.UserInputType==Enum.UserInputType.MouseButton1 or e.UserInputType==Enum.UserInputType.Touch then
+                                drag=e dragIndex=i lastX=e.Position.X
+                            end
+                        end)
+                    end
+                    table.insert(extraCleanup,UserInputService.InputChanged:Connect(function(e)
+                        if not drag or not (e==drag or (drag.UserInputType==Enum.UserInputType.MouseButton1 and e.UserInputType==Enum.UserInputType.MouseMovement)) then return end
+                        local delta=(e.Position.X-lastX)*.012 lastX=e.Position.X
+                        controls.angles[dragIndex]=(controls.angles[dragIndex]+delta)%(math.pi*2)
+                        if controls.sync then controls.angles[3-dragIndex]=controls.angles[dragIndex] end
+                        refreshCameras()
+                    end))
+                    table.insert(extraCleanup,UserInputService.InputEnded:Connect(function(e)
+                        if drag and (e==drag or (drag.UserInputType==Enum.UserInputType.MouseButton1 and e.UserInputType==Enum.UserInputType.MouseButton1)) then drag=nil end
+                    end))
+                    note.Text="Drag an avatar to rotate | Zoom affects both | Apply After keeps the target"
+                else
+                    local top=create("Frame",{Size=UDim2.new(1,0,0,30),BackgroundTransparency=1,ZIndex=24},content)
+                    action(top,changesOnly and "Differences only: ON" or "Differences only: OFF",0,0,1,28,function()
+                        changesOnly=not changesOnly draw()
+                    end,changesOnly)
+                    local sc=scroll(content,UDim2.fromOffset(0,34),UDim2.new(1,0,1,-34))
+                    sc.ZIndex=24
+                    local count=0
+                    local function comparisonRow(text,color,callback,entry)
+                        count=count+1
+                        local r=create("TextButton",{Size=UDim2.new(1,-6,0,42),BackgroundColor3=palette().panel,
+                            Text=text,TextColor3=color or palette().text,TextSize=12,TextWrapped=true,
+                            Font=Enum.Font.Gotham,LayoutOrder=count,ZIndex=25,BorderSizePixel=0},sc)
+                        corner(r)
+                        if callback then r.Activated:Connect(callback) else r.AutoButtonColor=false end
+                        if entry then
+                            create("ImageLabel",{Position=UDim2.fromOffset(4,4),Size=UDim2.fromOffset(34,34),
+                                BackgroundTransparency=1,Image="rbxthumb://type=Asset&id="..entry.id.."&w=150&h=150",ZIndex=26},r)
+                        end
+                        return r
+                    end
+                    if selectedTab=="Assets" then
+                        for _,data in ipairs(rows) do
+                            if not changesOnly or data.status~="Common" then
+                                local e=data.e
+                                local color=data.status=="After only" and Color3.fromRGB(83,190,144)
+                                    or data.status=="Before only" and Color3.fromRGB(239,139,145) or palette().muted
+                                local b=comparisonRow("        "..data.status.." | "..e.kind.." | "..(metadata[e.id] or tostring(e.id)),
+                                    color,function() clipText("Asset ID",tostring(e.id)) end,e)
+                                task.spawn(function()
+                                    local name=assetName(e.id)
+                                    if epoch==extraEpoch and b.Parent then b.Text="        "..data.status.." | "..e.kind.." | "..name.." ("..e.id..")" end
+                                end)
+                            end
+                        end
+                    else
+                        comparisonRow("Animation: Before ID > After ID",palette().muted)
+                        for _,m in ipairs(comparisonModes) do
+                            local x,y=animationValue(before,m),animationValue(after,m)
+                            if not changesOnly or x~=y then
+                                comparisonRow(m.." | "..x.." > "..y,x~=y and palette().accent or palette().muted,
+                                    function() clipText(m.." comparison",x.." -> "..y) end)
+                            end
+                        end
+                        comparisonRow("Body proportions",palette().muted)
+                        for _,k in ipairs(scaleKeys) do
+                            local x,y=before.Properties[k],after.Properties[k]
+                            if not changesOnly or x~=y then
+                                comparisonRow(k.." | "..tostring(x).." > "..tostring(y),x~=y and palette().accent or palette().muted)
+                            end
+                        end
+                    end
+                    if count==0 then comparisonRow("No differences",palette().muted) end
+                end
+                recolor()
+            end
+            draw()
+            log("INFO","COMPARE","Opened @"..before.Username.." vs @"..after.Username)
         end
         local function animationPreview()
             if settings.safeMode then setStatus("Disable Safe Mode to preview animations.",true) return end
