@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.7"
+local VERSION = "0.0.0.0.8"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -958,6 +958,26 @@ local function inspectedSnapshot()
     return nil
 end
 
+-- Asset inspection follows the visible comparison side, independently of
+-- the search target used by Apply, favorites and script exports.
+local function visibleAssetSnapshot()
+    if not state.compareOriginal then return inspectedSnapshot() end
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then return nil, "Original character unavailable." end
+    local description
+    local ok, result = pcall(function()
+        description = humanoid:GetAppliedDescription()
+        return capture(description, player.Name, player.UserId, humanoid.RigType)
+    end)
+    if description then description:Destroy() end
+    if not ok then
+        log("WARN", "ASSETS", "Original description unavailable", result)
+        return nil, "Could not read original avatar."
+    end
+    return result
+end
+
 local function exportScript()
     local snapshot = inspectedSnapshot()
     if not snapshot then setStatus("Search or apply an avatar before exporting.", true) return end
@@ -1126,7 +1146,9 @@ local function clearPreview()
     world:ClearAllChildren()
     focus, distance, previewDrag = nil, nil, nil
     previewBounds, previewZoom = nil, 1
-    state.previewSnapshot = nil
+    -- Keep the searched avatar when switching to Before so the comparison
+    -- does not discard the target's export or favorite data.
+    if not state.compareOriginal or state.stopped then state.previewSnapshot = nil end
 end
 state.clearPreview = clearPreview
 local function updateCamera()
@@ -1724,10 +1746,17 @@ do
     local assets=btn(a,"Assets",UDim2.new(1,-70,1,-144),UDim2.fromOffset(70,24))
     details.Size=UDim2.new(1,-76,0,24)
     connect(assets.Activated,function()
-        local snap=inspectedSnapshot()
-        if not snap then setStatus(tr("Search an avatar first.","Recherche un avatar."),true) return end
-        openModal(tr("Accessories","Accessoires"),false)
-        for _,entry in ipairs(unpackValue(snap.Accessories)) do
+        local snap,err=visibleAssetSnapshot()
+        if not snap then setStatus(err or tr("Search an avatar first.","Recherche un avatar."),true) return end
+        local side=state.compareOriginal and tr("Before","Avant") or tr("After","Apres")
+        local entries=unpackValue(snap.Accessories or {})
+        openModal(tr("Assets","Objets").." | "..side.." @"..snap.Username,false)
+        log("INFO","ASSETS",side,"@"..snap.Username,"accessories="..#entries)
+        if #entries==0 then
+            local empty=rowButton(tr("No accessories","Aucun accessoire"),function() end)
+            empty.Active=false
+        end
+        for _,entry in ipairs(entries) do
             local id=entry.AssetId
             local b=rowButton("       "..tostring(entry.AccessoryType).." | "..tostring(id),function()
                 local clip=setclipboard or toclipboard
@@ -1991,9 +2020,9 @@ connect(restoreButton.Activated, function()
 end)
 connect(close.Activated, function() state:Stop() end)
 connect(idsButton.Activated, function()
-    local snapshot = inspectedSnapshot()
-    if not snapshot then setStatus("Search or apply an avatar first.", true) return end
-    showText("Avatar IDs", idReport(snapshot))
+    local snapshot, err = visibleAssetSnapshot()
+    if not snapshot then setStatus(err or "Search or apply an avatar first.", true) return end
+    showText("Avatar IDs | " .. (state.compareOriginal and "Before" or "After") .. " @" .. snapshot.Username, idReport(snapshot))
 end)
 connect(copyButton.Activated, function()
     local scriptText = exportScript()
