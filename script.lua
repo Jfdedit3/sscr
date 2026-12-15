@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.10"
+local VERSION = "0.0.0.0.11"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -2048,11 +2048,22 @@ do
             assert(snap.RigType=="R6" or snap.RigType=="R15","Invalid rig")
             assert(type(snap.Properties)=="table" and type(snap.Accessories)=="table" and #snap.Accessories<=100,"Invalid outfit")
             assert(type(snap.Children or {})=="table" and #(snap.Children or {})<=150,"Invalid children")
+            for k in pairs(snap.Properties) do assert(table.find(properties,k),"Invalid property: "..tostring(k)) end
             for _,child in ipairs(snap.Children or {}) do
-                assert(child.ClassName=="AccessoryDescription" or child.ClassName=="BodyPartDescription","Invalid child class")
+                assert(type(child)=="table" and type(child.Properties)=="table","Invalid child")
+                local allowed=childProperties[child.ClassName]
+                assert(allowed,"Invalid child class")
+                for k in pairs(child.Properties) do assert(table.find(allowed,k),"Invalid child property: "..tostring(k)) end
             end
-            local d=restoreDescription(snap) d:Destroy()
-            return snap
+            for _,a in ipairs(unpackValue(snap.Accessories)) do
+                assert(type(a)=="table" and type(a.AssetId)=="number" and a.AssetId>0 and a.AssetId%1==0,"Invalid accessory ID")
+                assert(typeof(a.AccessoryType)=="EnumItem" and a.AccessoryType.EnumType==Enum.AccessoryType,"Invalid accessory type")
+            end
+            local d=restoreDescription(snap)
+            local ok,result=pcall(capture,d,snap.Username,snap.UserId,Enum.HumanoidRigType[snap.RigType])
+            d:Destroy()
+            assert(ok,result)
+            return result
         end
         local saved=env.SSCRPresets
         if type(readfile)=="function" then
@@ -2091,7 +2102,8 @@ do
         end
         local function clipText(label,value)
             local clip=setclipboard or toclipboard
-            if type(clip)=="function" and pcall(clip,value) then setStatus("Copied: "..label) else showText(label,value) end
+            if type(clip)=="function" and pcall(clip,value) then setStatus("Copied: "..label)
+            else closeModal() showText(label,value) end
         end
         local function original()
             local h=player.Character and player.Character:FindFirstChildOfClass("Humanoid")
@@ -2114,6 +2126,7 @@ do
             end
             state.draftSnapshot=copySnapshot(snap)
             input.Text=snap.Username
+            updateFavoriteButton()
             state.compareOriginal=false
             compare.Text=tr("Before","Avant")
             log("INFO","EDITOR","Draft @"..snap.Username,"accessories="..#snap.Accessories)
@@ -2165,6 +2178,26 @@ do
             end
             return tostring(id)
         end
+        local function assetDiff(left,right)
+            local old,new={},{}
+            for _,e in ipairs(entries(left)) do old[e.kind..":"..e.id]=e end
+            for _,e in ipairs(entries(right)) do new[e.kind..":"..e.id]=e end
+            openModal("Asset comparison | Before / After",false)
+            local count=0
+            local function item(e,prefix)
+                count=count+1
+                local b=rowButton("       "..prefix.." | "..e.kind.." | "..(metadata[e.id] or tostring(e.id)),function()
+                    clipText("Asset ID",tostring(e.id))
+                end)
+                create("ImageLabel",{BackgroundTransparency=1,Position=UDim2.fromOffset(3,3),Size=UDim2.fromOffset(34,34),
+                    Image="rbxthumb://type=Asset&id="..e.id.."&w=150&h=150",ZIndex=23},b)
+            end
+            for k,e in pairs(old) do if not new[k] then item(e,"Before only") end end
+            for k,e in pairs(new) do if not old[k] then item(e,"After only") end end
+            for k,e in pairs(new) do if old[k] then item(e,"Common") end end
+            if count==0 then rowButton("No assets to compare",function() end) end
+            rowButton("Back to assets",function() state.showAssets() end)
+        end
         function state.showAssets()
             local snap,err,isOriginal=visibleAssetSnapshot()
             if not snap then setStatus(err or "Avatar unavailable",true) return end
@@ -2186,12 +2219,22 @@ do
                 end)
                 rowButton("Export outfit JSON",function() clipText("Outfit JSON",HttpService:JSONEncode(snap)) end)
                 rowButton("Edit this outfit",function() setDraft(snap,true) closeModal() state.switchTab("Editor") end)
+                rowButton("Compare assets (Before / After)",guard(function()
+                    local target=inspectedSnapshot()
+                    assert(target,"Search an avatar first")
+                    assetDiff(original(),target)
+                end))
                 local pending={}
                 for _,entry in ipairs(items) do
                     local name=metadata[entry.id] or tostring(entry.id)
-                    if (category=="All" or category==entry.cat) and (query=="" or (name.." "..entry.kind.." "..entry.id):lower():find(query,1,true)) then
+                    local function matches(nameText)
+                        return query=="" or (nameText.." "..entry.kind.." "..entry.id):lower():find(query,1,true)~=nil
+                    end
+                    if (category=="All" or category==entry.cat) and (matches(name) or not metadata[entry.id]) then
                         local b=rowButton("        "..name.." | "..entry.kind.." | "..entry.id,guard(function()
                             openModal(entry.kind.." | "..entry.id,false)
+                            create("ImageLabel",{BackgroundTransparency=1,Size=UDim2.new(1,-8,0,130),
+                                ScaleType=Enum.ScaleType.Fit,Image="rbxthumb://type=Asset&id="..entry.id.."&w=420&h=420",ZIndex=23},list)
                             rowButton(metadata[entry.id] or tostring(entry.id),function() end)
                             rowButton("Copy ID",function() clipText("Asset ID",tostring(entry.id)) end)
                             rowButton("Copy catalog link",function() clipText("Catalog URL","https://www.roblox.com/catalog/"..entry.id) end)
@@ -2212,7 +2255,8 @@ do
                         end))
                         create("ImageLabel",{BackgroundTransparency=1,Position=UDim2.fromOffset(3,3),Size=UDim2.fromOffset(34,34),
                             Image="rbxthumb://type=Asset&id="..entry.id.."&w=150&h=150",ZIndex=23},b)
-                        table.insert(pending,{entry=entry,button=b})
+                        table.insert(pending,{entry=entry,button=b,matches=matches})
+                        b.Visible=matches(name) or query==""
                     end
                 end
                 if #pending==0 then rowButton("No matching assets",function() end) end
@@ -2220,7 +2264,10 @@ do
                     for _,p in ipairs(pending) do
                         if state.stopped or not p.button.Parent or not modal.Visible then break end
                         local name=assetName(p.entry.id)
-                        if p.button.Parent then p.button.Text="        "..name.." | "..p.entry.kind.." | "..p.entry.id end
+                        if p.button.Parent then
+                            p.button.Text="        "..name.." | "..p.entry.kind.." | "..p.entry.id
+                            p.button.Visible=p.matches(name)
+                        end
                         task.wait(.04)
                     end
                 end)
@@ -2324,11 +2371,29 @@ do
                     local assembled,reason=assemblePreview(model) assert(assembled,reason)
                     model.Parent=w
                     local root=model:FindFirstChild("HumanoidRootPart")
-                    local sizeY=math.max(3,root.Size.Y+4*(tonumber(desc.HeightScale) or 1))
-                    local center=root.Position+Vector3.new(0,.35,0)
-                    local aspect=math.max(.25,vp.AbsoluteSize.X/math.max(1,vp.AbsoluteSize.Y))
-                    local distance=math.max(sizeY,sizeY/aspect)*1.8
-                    c.CFrame=CFrame.lookAt(center+Vector3.new(0,0,-distance),center)
+                    local lo,hi
+                    for _,part in ipairs(model:GetChildren()) do
+                        if part:IsA("BasePart") and part~=root and part.Transparency<1 then
+                            local r,u,l,h=part.CFrame.RightVector,part.CFrame.UpVector,part.CFrame.LookVector,part.Size*.5
+                            local e=Vector3.new(math.abs(r.X)*h.X+math.abs(u.X)*h.Y+math.abs(l.X)*h.Z,
+                                math.abs(r.Y)*h.X+math.abs(u.Y)*h.Y+math.abs(l.Y)*h.Z,
+                                math.abs(r.Z)*h.X+math.abs(u.Z)*h.Y+math.abs(l.Z)*h.Z)
+                            local a,b=part.Position-e,part.Position+e
+                            lo=lo and Vector3.new(math.min(lo.X,a.X),math.min(lo.Y,a.Y),math.min(lo.Z,a.Z)) or a
+                            hi=hi and Vector3.new(math.max(hi.X,b.X),math.max(hi.Y,b.Y),math.max(hi.Z,b.Z)) or b
+                        end
+                    end
+                    local center=lo and (lo+hi)*.5 or root.Position
+                    local bounds=lo and hi-lo or Vector3.new(4,6,3)
+                    local function fit()
+                        if not vp.Parent then return end
+                        local aspect=math.max(.25,vp.AbsoluteSize.X/math.max(1,vp.AbsoluteSize.Y))
+                        local v=math.rad(c.FieldOfView/2)
+                        local distance=math.max(2,bounds.Magnitude*.55/math.sin(math.min(v,math.atan(math.tan(v)*aspect))))
+                        c.CFrame=CFrame.lookAt(center+Vector3.new(0,0,-distance),center)
+                    end
+                    fit()
+                    vp:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
                     if mode and not settings.safeMode then
                         local h=model:FindFirstChildOfClass("Humanoid")
                         for _,part in ipairs(model:GetDescendants()) do
@@ -2414,6 +2479,7 @@ do
             row(editor,"Export JSON",guard(function() clipText("Outfit JSON",HttpService:JSONEncode(draft())) end))
             row(editor,"Animation preview",animationPreview)
             row(editor,"Side by side comparison",guard(function() previewModal("Avatar comparison",original(),draft()) end))
+            row(editor,"Compare asset lists",guard(function() assetDiff(original(),draft()) end))
             row(editor,"Performance monitor",state.showPerformance)
             recolor()
         end
