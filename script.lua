@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.18"
+local VERSION = "0.0.0.0.19"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -1809,8 +1809,9 @@ connect(gui.Destroying, function()
 end)
 
 
--- Studio UI: reuse the existing engine controls and preview, never duplicate the morph engine.
-do
+-- Separate function scopes keep Luau's 200-register limit independent of the engine.
+-- Studio UI: reuse the existing engine controls and preview.
+local function initStudio()
     local configPath = "sscr_studio_settings.json"
     local defaultsUI = {lang="en", theme="dark", accent="violet", compact=false,
         rotate=true, remember=true, respawn=true, debug=true, groundSnap=true, safeMode=false, shortcut="RightShift",
@@ -2318,8 +2319,9 @@ do
         if timer>.5 then timer=0 if rendered~=logRevision then renderLogs() end end
     end)
 
-    -- Outfit Studio: isolated draft and bounded history.
-    do
+    -- Independent function register frame; a plain do/end block shares
+    -- registers with the surrounding Studio initialization function.
+    local function initEditor()
         local editor=scroll(page.Editor,UDim2.new(),UDim2.fromScale(1,1))
         local undo,redo,presets={},{},{}
         local presetPath="sscr_outfit_presets.json"
@@ -3393,6 +3395,7 @@ do
             recolor()
         end
     end
+    initEditor()
 
     state.switchTab=function(name)
         active=name
@@ -3449,6 +3452,7 @@ do
     end
     log("INFO","STUDIO","Tabs, embedded preview, settings and log console ready")
 end
+initStudio()
 
 connect(applyButton.Activated, function()
     local snapshot=inspectedSnapshot()
