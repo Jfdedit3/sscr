@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.1"
+local VERSION = "0.0.0.0.2"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local function log(level, category, ...)
@@ -580,6 +580,7 @@ local function loadAvatar(target)
         model:PivotTo(desiredRootFrame() * pivotOffset)
         model.Parent = visualFolder
         state.model = model
+        log("INFO", "SYNC", "Full-rig pivot; PostSimulation + post-camera render")
         log("INFO", "MODEL", "Parented", objectName(model), "root=" .. vec(visualRoot.Position),
             "expected=" .. vec(desiredRootFrame().Position), "real=" .. vec(root.Position))
         -- Reapply once after the rig has entered Workspace, since the engine can
@@ -595,7 +596,14 @@ local function loadAvatar(target)
                 log("WARN", "PHYSICS", "Visual root lost anchor; restoring")
                 visualRoot.Anchored = true
             end
-            visualRoot.CFrame = desiredRootFrame()
+            -- Move the entire visual rig together, preserving the current animated pose.
+            -- Moving only the root can leave constrained limbs one physics step behind.
+            local desired = desiredRootFrame()
+            local current = visualRoot.CFrame
+            if (current.Position - desired.Position).Magnitude > 0.0001
+                or current.LookVector:Dot(desired.LookVector) < 0.999999 then
+                model:PivotTo(desired * current:ToObjectSpace(model:GetPivot()))
+            end
         end
         local cameraRay = RaycastParams.new()
         cameraRay.FilterType = Enum.RaycastFilterType.Exclude
@@ -720,11 +728,13 @@ local function loadAvatar(target)
         connect(humanoid.Died, function()
             log("WARN", "HUMANOID", "Real character died", "real=" .. vec(root.Position))
         end, true)
-        connect(RunService.PreSimulation, followCharacter, true)
-        -- Run the camera guard strictly after Roblox's native camera update.
+        -- Sample the actual character after physics, not before it.
+        connect(RunService.PostSimulation, followCharacter, true)
+        -- Align again immediately before display, after the native camera update.
         local renderName = "LocalAvatarVisualCamera_" .. HttpService:GenerateGUID(false)
         RunService:BindToRenderStep(renderName, Enum.RenderPriority.Camera.Value + 1, function()
             if state.stopped or not root.Parent or not model.Parent or player.Character ~= character then return end
+            followCharacter()
             checkCamera()
             for object in pairs(state.hidden) do
                 if object.Parent and object.LocalTransparencyModifier ~= 1 then
@@ -738,6 +748,7 @@ local function loadAvatar(target)
         local lastDiagnostic = 0
         local lastRootY = root.Position.Y
         local lastState, lastSubject
+        local locomotion = "idle"
         local diagnosticStart = os.clock()
         connect(RunService.PreRender, function(dt)
             if not root.Parent or not model.Parent or player.Character ~= character then return end
@@ -796,9 +807,19 @@ local function loadAvatar(target)
             elseif movementState == Enum.HumanoidStateType.Climbing then play("climb", math.clamp(math.abs(velocity.Y) / 5, 0, 3))
             elseif movementState == Enum.HumanoidStateType.Swimming then
                 if velocity.Magnitude > 1 then play("swim", math.clamp(velocity.Magnitude / 10, 0.2, 3)) else play("swimidle") end
-            elseif moving and speed > 0.5 then
-                if speed > 10 then play("run", math.clamp(speed / 16, 0.2, 3)) else play("walk", math.clamp(speed / 8, 0.2, 3)) end
-            else play("idle") end
+            elseif moving and speed > (locomotion == "idle" and 0.65 or 0.35) then
+                -- Hysteresis prevents walk/run tracks from alternating near the speed threshold.
+                local nextMode = (locomotion == "run" and speed >= 9 or speed > 11) and "run" or "walk"
+                if nextMode ~= locomotion then
+                    log("INFO", "LOCOMOTION", locomotion .. " -> " .. nextMode, "speed=" .. string.format("%.2f", speed))
+                    locomotion = nextMode
+                end
+                play(locomotion, math.clamp(speed / (locomotion == "run" and 16 or 8), 0.2, 3))
+            else
+                if locomotion ~= "idle" then log("INFO", "LOCOMOTION", locomotion .. " -> idle") end
+                locomotion = "idle"
+                play("idle")
+            end
         end, true)
         snapshot.AnimationIds = animationIds
         state.selectedSnapshot = snapshot
