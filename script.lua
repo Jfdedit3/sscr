@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.5"
+local VERSION = "0.0.0.0.6"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -1146,6 +1146,125 @@ connect(animationButton.Activated, function()
         end
     end
 end)
+-- Static preview rigs have no physics step to assemble loose parts. Resolve
+-- the rest pose from the rig joints/attachments before freezing the model.
+local function assemblePreview(model)
+    local root = assert(model:FindFirstChild("HumanoidRootPart"), "Missing preview root")
+    local graph, body, parts = {}, {}, {}
+    for _, item in ipairs(model:GetDescendants()) do
+        if item:IsA("BaseScript") then
+            item:Destroy()
+        elseif item:IsA("BasePart") then
+            item.CanCollide, item.CanTouch, item.CanQuery = false, false, false
+            item.LocalTransparencyModifier = 0
+            graph[item] = {}
+            table.insert(parts, item)
+            if item.Parent == model then body[item] = true end
+        elseif item:IsA("Decal") then
+            pcall(function() item.LocalTransparencyModifier = 0 end)
+        end
+    end
+    local h = model:FindFirstChildOfClass("Humanoid")
+    if h then
+        h.EvaluateStateMachine = false
+        h.AutoRotate = false
+        h.RequiresNeck = false
+    end
+    local function edge(a,b,offset)
+        if not graph[a] or not graph[b] or a==b then return end
+        table.insert(graph[a], {part=b, offset=offset})
+        table.insert(graph[b], {part=a, offset=offset:Inverse()})
+    end
+    local motors, constraints, welds = 0,0,0
+    for _, j in ipairs(model:GetDescendants()) do
+        if j:IsA("Motor6D") or j:IsA("Weld") or j:IsA("ManualWeld") then
+            edge(j.Part0,j.Part1,j.C0*j.C1:Inverse())
+            motors=motors+1
+        elseif j:IsA("AnimationConstraint") or j:IsA("RigidConstraint") then
+            local a,b=j.Attachment0,j.Attachment1
+            if a and b and a.Parent:IsA("BasePart") and b.Parent:IsA("BasePart") then
+                edge(a.Parent,b.Parent,a.CFrame*b.CFrame:Inverse())
+                constraints=constraints+1
+            end
+        elseif j:IsA("WeldConstraint") then
+            -- WeldConstraint has no exposed rest offset. Do not reuse a
+            -- potentially broken world-space displacement for body joints.
+            welds=welds+1
+        end
+    end
+    -- Rig attachments provide a second source of rest transforms for R15.
+    local bodyAttachments={}
+    for part in pairs(body) do
+        for _, a in ipairs(part:GetChildren()) do
+            if a:IsA("Attachment") then
+                local bucket=bodyAttachments[a.Name] or {}
+                bodyAttachments[a.Name]=bucket
+                table.insert(bucket,a)
+            end
+        end
+    end
+    for name,bucket in pairs(bodyAttachments) do
+        if name:sub(-13)=="RigAttachment" and #bucket==2 then
+            local a,b=bucket[1],bucket[2]
+            edge(a.Parent,b.Parent,a.CFrame*b.CFrame:Inverse())
+        end
+    end
+    -- Accessory attachments are resolved against the actual body, rather
+    -- than leaving a disconnected Handle at its original asset position.
+    for _, accessory in ipairs(model:GetChildren()) do
+        if accessory:IsA("Accessory") then
+            local handle=accessory:FindFirstChild("Handle")
+            if handle and handle:IsA("BasePart") then
+                for _, a in ipairs(handle:GetChildren()) do
+                    local matches=a:IsA("Attachment") and bodyAttachments[a.Name]
+                    if matches and #matches>0 then
+                        local b=matches[1]
+                        edge(b.Parent,handle,b.CFrame*a.CFrame:Inverse())
+                        break
+                    end
+                end
+            end
+        end
+    end
+    local frames={[root]=CFrame.new()}
+    local queue={root}
+    local cursor=1
+    while cursor<=#queue do
+        local part=queue[cursor]
+        cursor=cursor+1
+        for _, link in ipairs(graph[part]) do
+            if not frames[link.part] then
+                frames[link.part]=frames[part]*link.offset
+                table.insert(queue,link.part)
+            end
+        end
+    end
+    local missing, skipped={},{}
+    for part in pairs(body) do
+        if not frames[part] then table.insert(missing,part.Name) end
+    end
+    log(#missing>0 and "WARN" or "INFO","PREVIEW_RIG",
+        "parts="..#parts,"assembled="..#queue,"joints="..motors,
+        "constraints="..constraints,"weldConstraints="..welds,
+        "missingBody="..table.concat(missing,","))
+    if #missing>0 then return false,"Unconnected body: "..table.concat(missing,", ") end
+    -- Freeze only after all desired positions have been calculated. Assign
+    -- exact per-part frames, rather than relying on PivotTo to assemble joints.
+    for _, part in ipairs(parts) do part.Anchored=true end
+    for _, part in ipairs(parts) do
+        if frames[part] then part.CFrame=frames[part]
+        else
+            part.LocalTransparencyModifier=1
+            table.insert(skipped,part.Name)
+        end
+    end
+    if #skipped>0 then
+        log("WARN","PREVIEW_RIG","Disconnected visual parts hidden",table.concat(skipped,","))
+    end
+    root.Transparency=1
+    return true
+end
+
 local function requestPreview()
     local query = input.Text:match("^%s*(.-)%s*$"):gsub("^@", "")
     if query == "" then
@@ -1180,17 +1299,21 @@ local function requestPreview()
             if state.stopped or epoch ~= previewEpoch then return end
             model = Players:CreateHumanoidModelFromDescriptionAsync(desc, rig)
             if state.stopped or epoch ~= previewEpoch then return end
-            for _, item in ipairs(model:GetDescendants()) do
-                if item:IsA("BaseScript") then item:Destroy()
-                elseif item:IsA("BasePart") then
-                    item.CanCollide, item.CanTouch, item.CanQuery = false, false, false
-                    item.LocalTransparencyModifier = 0
-                    item.Anchored = true
-                elseif item:IsA("Decal") then
-                    pcall(function() item.LocalTransparencyModifier = 0 end)
-                end
+            if not compareOriginal and userId then
+                state.previewSnapshot=capture(desc,name,userId,rig)
+                updateFavoriteButton()
             end
-            model:PivotTo(CFrame.new())
+            local assembled, reason=assemblePreview(model)
+            if not assembled then
+                model:Destroy()
+                model=nil
+                if state.onPreview then state.onPreview(name,rig,desc) end
+                if state.previewFallback and (userId or compareOriginal) then
+                    state.previewFallback(userId or player.UserId,reason)
+                    return
+                end
+                error(reason)
+            end
             model.Parent = world
             viewport.CurrentCamera = camera
             camera.FieldOfView = 35
@@ -1228,10 +1351,6 @@ local function requestPreview()
             log("INFO","PREVIEW","@"..name,"bodyParts="..bodyCount,"body="..vec(previewBounds),
                 "full="..vec(fullSize),"focus="..vec(focus),"fullCenter="..vec(fullCF.Position),
                 "distance="..tostring(distance),"viewport="..tostring(viewport.AbsoluteSize))
-            if not compareOriginal and userId then
-                state.previewSnapshot=capture(desc,name,userId,rig)
-                updateFavoriteButton()
-            end
             if not state.openEmbeddedPreview then modalTitle.Text = "3D preview @" .. name end
             hint.Text = "Drag to rotate"
             if state.onPreview then state.onPreview(name, rig, desc) end
@@ -1461,6 +1580,14 @@ do
     viewport.Visible=true
     viewport.ZIndex=1
     paint(viewport,"bg")
+    local fallbackImage=create("ImageLabel",{BackgroundTransparency=1,Size=UDim2.fromScale(1,1),
+        ScaleType=Enum.ScaleType.Fit,Image="",Visible=false,ZIndex=3},viewport)
+    state.previewFallback=function(userId,reason)
+        fallbackImage.Image="rbxthumb://type=Avatar&id="..tostring(userId).."&w=420&h=420"
+        fallbackImage.Visible=true
+        hint.Text="2D fallback | "..tostring(reason)
+        log("WARN","PREVIEW","Using public thumbnail",reason)
+    end
     hint.Parent=avatarPanel
     hint.Position,hint.Size=UDim2.new(0,8,1,-40),UDim2.new(1,-16,0,16)
     hint.Visible,hint.ZIndex=true,2
@@ -1518,6 +1645,8 @@ do
     end)
     state.openEmbeddedPreview=function()
         clearPreview()
+        fallbackImage.Visible=false
+        fallbackImage.Image=""
         viewport.Visible=true
         hint.Text=tr("Loading avatar...","Chargement...")
         fill.Size=UDim2.fromScale(.35,1)
@@ -1528,6 +1657,7 @@ do
         info.Text=rig.Name.." | "..#desc:GetAccessories(true).." "..tr("accessories","accessoires")
         fill.Size=UDim2.fromScale(1,1)
         hint.Text=tr("Drag to rotate","Glisser pour tourner")
+        setStatus(tr("Preview ready. Apply to wear.","Apercu pret. Applique pour porter."))
     end
     state.onPreviewError=function(message)
         fill.Size=UDim2.fromScale(0,1)
