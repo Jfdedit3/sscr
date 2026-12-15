@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.12"
+local VERSION = "0.0.0.0.13"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -1173,6 +1173,11 @@ local previewBounds, previewZoom = nil, 1
 local function clearPreview()
     previewEpoch = previewEpoch + 1
     if previewConnection then previewConnection:Disconnect() previewConnection = nil end
+    if state.previewIdleTrack then
+        local track=state.previewIdleTrack
+        state.previewIdleTrack=nil
+        pcall(function() track:Stop(0) track:Destroy() end)
+    end
     world:ClearAllChildren()
     focus, distance, previewDrag = nil, nil, nil
     previewBounds, previewZoom = nil, 1
@@ -1413,6 +1418,124 @@ local function assemblePreview(model)
     return true
 end
 
+-- Default idle belongs only to the mannequin in the main ViewportFrame.
+local function startPreviewIdle(model,rig,id,epoch)
+    if state.settings and state.settings.safeMode then
+        log("INFO","PREVIEW_IDLE","Disabled by Safe Mode")
+        return
+    end
+    local fallback=defaults[rig.Name] and defaults[rig.Name].idle
+    local candidates={}
+    if type(id)=="number" and id>0 then table.insert(candidates,id) end
+    if fallback and fallback~=id then table.insert(candidates,fallback) end
+    task.spawn(function()
+        local function alive()
+            return not state.stopped and epoch==previewEpoch and model.Parent==world
+        end
+        local h=model:FindFirstChildOfClass("Humanoid")
+        local root=model:FindFirstChild("HumanoidRootPart")
+        if not h or not root or not alive() then return end
+        local animator=h:FindFirstChildOfClass("Animator")
+        if not animator then animator=Instance.new("Animator") animator.Parent=h end
+        for _,assetId in ipairs(candidates) do
+            if not alive() or (state.settings and state.settings.safeMode) then return end
+            local anim=Instance.new("Animation")
+            anim.Name="SSCRPreviewIdle"
+            anim.AnimationId="rbxassetid://"..assetId
+            anim.Parent=model
+            local track
+            local ok,err=pcall(function()
+                track=animator:LoadAnimation(anim)
+                track.Priority=Enum.AnimationPriority.Idle
+                track.Looped=true
+                track:Play(0,1,0)
+            end)
+            if ok then
+                local deadline=os.clock()+4
+                while alive() and track.Length<=0 and os.clock()<deadline do task.wait(.1) end
+                if alive() and track.Length>0 and not (state.settings and state.settings.safeMode) then
+                    local rest={}
+                    local ready,reason=pcall(function()
+                        for _,part in ipairs(model:GetDescendants()) do
+                            if part:IsA("BasePart") then rest[part]=part.CFrame
+                            elseif part:IsA("AnimationConstraint") then
+                                part.IsKinematic=true
+                                part.Enabled=true
+                            end
+                        end
+                        -- Attach only otherwise-unconnected accessory handles to their
+                        -- matching body attachment; retain the assembled rest position.
+                        for _,accessory in ipairs(model:GetChildren()) do
+                            if accessory:IsA("Accessory") then
+                                local handle=accessory:FindFirstChild("Handle")
+                                if handle and handle:IsA("BasePart") and handle.LocalTransparencyModifier<1 then
+                                    local linked=false
+                                    for _,j in ipairs(model:GetDescendants()) do
+                                        if j:IsA("JointInstance") or j:IsA("WeldConstraint") then
+                                            local a,b=j.Part0,j.Part1
+                                            if (a==handle and b and not b:IsDescendantOf(accessory)) or (b==handle and a and not a:IsDescendantOf(accessory)) then linked=true break end
+                                        elseif j:IsA("RigidConstraint") or j:IsA("AnimationConstraint") then
+                                            local a,b=j.Attachment0,j.Attachment1
+                                            local p0,p1=a and a.Parent,b and b.Parent
+                                            if (p0==handle and p1 and not p1:IsDescendantOf(accessory)) or (p1==handle and p0 and not p0:IsDescendantOf(accessory)) then linked=true break end
+                                        end
+                                    end
+                                    if not linked then
+                                        for _,a in ipairs(handle:GetChildren()) do
+                                            if a:IsA("Attachment") then
+                                                for _,body in ipairs(model:GetChildren()) do
+                                                    if body:IsA("BasePart") then
+                                                        local match=body:FindFirstChild(a.Name)
+                                                        if match and match:IsA("Attachment") then
+                                                            local weld=Instance.new("WeldConstraint")
+                                                            weld.Name="SSCRPreviewAccessoryWeld"
+                                                            weld.Part0,weld.Part1=body,handle
+                                                            weld.Parent=handle
+                                                            linked=true break
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                            if linked then break end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        for part in pairs(rest) do
+                            part.Anchored=part==root or part.LocalTransparencyModifier>=1
+                        end
+                        root.Anchored=true
+                        track:AdjustSpeed(1)
+                    end)
+                    if ready then
+                        state.previewIdleTrack=track
+                        hint.Text="Idle animation | Drag to rotate"
+                        log("INFO","PREVIEW_IDLE","Playing",assetId,"length="..string.format("%.2f",track.Length),
+                            assetId==fallback and "standard" or "avatar")
+                        return
+                    end
+                    pcall(function() track:Stop(0) end)
+                    for part in pairs(rest) do if part.Parent then part.Anchored=true end end
+                    for part,cf in pairs(rest) do if part.Parent then part.CFrame=cf end end
+                    log("WARN","PREVIEW_IDLE","Rig animation setup failed",reason)
+                else
+                    log("WARN","PREVIEW_IDLE","Animation not available",assetId)
+                end
+            else
+                log("WARN","PREVIEW_IDLE","Load failed",assetId,err)
+            end
+            if track then pcall(function() track:Stop(0) track:Destroy() end) end
+            anim:Destroy()
+            if not alive() then return end
+        end
+        if alive() then
+            hint.Text="Static preview | Drag to rotate"
+            log("INFO","PREVIEW_IDLE","Static preview retained")
+        end
+    end)
+end
+
 local function requestPreview()
     local query = input.Text:match("^%s*(.-)%s*$"):gsub("^@", "")
     if query == "" then
@@ -1503,8 +1626,17 @@ local function requestPreview()
             if not state.openEmbeddedPreview then modalTitle.Text = "3D preview @" .. name end
             hint.Text = "Drag to rotate"
             if state.onPreview then state.onPreview(name, rig, desc) end
+            startPreviewIdle(model,rig,desc.IdleAnimation,epoch)
+            local idlePaused=nil
             previewConnection = RunService.PreRender:Connect(function(dt)
-                if autoRotate and not previewDrag and (not state.previewIsVisible or state.previewIsVisible()) then yaw = (yaw + dt * 0.55) % (math.pi * 2) updateCamera() end
+                local visible=not state.previewIsVisible or state.previewIsVisible()
+                local paused=not visible or (state.settings and state.settings.safeMode==true)
+                local track=state.previewIdleTrack
+                if track and idlePaused~=paused then
+                    idlePaused=paused
+                    track:AdjustSpeed(paused and 0 or 1)
+                end
+                if autoRotate and not previewDrag and visible then yaw = (yaw + dt * 0.55) % (math.pi * 2) updateCamera() end
             end)
         end)
         if desc then desc:Destroy() end
@@ -1929,6 +2061,7 @@ do
             settings.safeMode=not settings.safeMode
             saveUI()
             if state.selectedSnapshot then task.spawn(loadAvatar,copySnapshot(state.selectedSnapshot)) end
+            if state.compareOriginal or input.Text~="" then requestPreview() end
             renderSettings()
         end)
         row(settingsList,tr("Reset settings","Reinitialiser les reglages"),function()
