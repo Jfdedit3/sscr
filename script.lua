@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.8"
+local VERSION = "0.0.0.0.9"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -961,7 +961,18 @@ end
 -- Asset inspection follows the visible comparison side, independently of
 -- the search target used by Apply, favorites and script exports.
 local function visibleAssetSnapshot()
-    if not state.compareOriginal then return inspectedSnapshot() end
+    local query = input.Text:match("^%s*(.-)%s*$"):gsub("^@", "")
+    -- With no search, the only available avatar is the original character.
+    local original = state.compareOriginal or query == ""
+    if not original then
+        local snapshot = inspectedSnapshot()
+        if snapshot then return snapshot, nil, false end
+        -- A typed but unresolved name must not be mistaken for the displayed avatar.
+        if state.previewSnapshot or state.selectedSnapshot then
+            return nil, "Search this avatar first.", false
+        end
+        original = true
+    end
     local character = player.Character
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
     if not humanoid then return nil, "Original character unavailable." end
@@ -975,7 +986,7 @@ local function visibleAssetSnapshot()
         log("WARN", "ASSETS", "Original description unavailable", result)
         return nil, "Could not read original avatar."
     end
-    return result
+    return result, nil, true
 end
 
 local function exportScript()
@@ -1718,7 +1729,9 @@ do
     connect(zoomIn.Activated,function() previewZoom=math.max(.25,previewZoom/1.15) fitPreviewCamera() end)
     connect(turn.Activated,function() yaw=yaw+math.pi updateCamera() end)
     connect(compare.Activated,function()
-        state.compareOriginal=not state.compareOriginal
+        local query=input.Text:match("^%s*(.-)%s*$"):gsub("^@", "")
+        -- No target yet: Before remains available; After requires a search.
+        state.compareOriginal=query=="" or not state.compareOriginal
         compare.Text=state.compareOriginal and tr("After","Apres") or tr("Before","Avant")
         requestPreview()
     end)
@@ -1746,9 +1759,9 @@ do
     local assets=btn(a,"Assets",UDim2.new(1,-70,1,-144),UDim2.fromOffset(70,24))
     details.Size=UDim2.new(1,-76,0,24)
     connect(assets.Activated,function()
-        local snap,err=visibleAssetSnapshot()
-        if not snap then setStatus(err or tr("Search an avatar first.","Recherche un avatar."),true) return end
-        local side=state.compareOriginal and tr("Before","Avant") or tr("After","Apres")
+        local snap,err,original=visibleAssetSnapshot()
+        if not snap then setStatus(err or tr("Avatar unavailable.","Avatar indisponible."),true) return end
+        local side=original and tr("Before","Avant") or tr("After","Apres")
         local entries=unpackValue(snap.Accessories or {})
         openModal(tr("Assets","Objets").." | "..side.." @"..snap.Username,false)
         log("INFO","ASSETS",side,"@"..snap.Username,"accessories="..#entries)
@@ -1799,8 +1812,9 @@ do
         if active=="Avatar" then searchAvatar() end
     end
     state.onRestored=function()
-        state.compareOriginal=false
-        compare.Text=tr("Before","Avant")
+        state.compareOriginal=true
+        compare.Text=tr("After","Apres")
+        requestPreview()
     end
     state.onStatus=function(message,failed)
         local lower=message:lower()
@@ -2005,6 +2019,21 @@ do
     autoRotate=settings.rotate
     recolor()
     state.switchTab("Avatar")
+    if not INITIAL_SNAPSHOT and input.Text=="" then
+        state.compareOriginal=true
+        compare.Text=tr("After","Apres")
+        hint.Text=tr("Your original avatar","Ton avatar original")
+        setStatus(tr("Original avatar: Assets available without search.","Avatar original : objets disponibles sans recherche."))
+        local initialEpoch=previewEpoch
+        task.defer(function()
+            local character=player.Character or player.CharacterAdded:Wait()
+            local humanoid=character:WaitForChild("Humanoid",15)
+            if humanoid and not state.stopped and previewEpoch==initialEpoch
+                and input.Text=="" and state.compareOriginal then
+                requestPreview()
+            end
+        end)
+    end
     log("INFO","STUDIO","Tabs, embedded preview, settings and log console ready")
 end
 
@@ -2020,9 +2049,9 @@ connect(restoreButton.Activated, function()
 end)
 connect(close.Activated, function() state:Stop() end)
 connect(idsButton.Activated, function()
-    local snapshot, err = visibleAssetSnapshot()
-    if not snapshot then setStatus(err or "Search or apply an avatar first.", true) return end
-    showText("Avatar IDs | " .. (state.compareOriginal and "Before" or "After") .. " @" .. snapshot.Username, idReport(snapshot))
+    local snapshot, err, original = visibleAssetSnapshot()
+    if not snapshot then setStatus(err or "Avatar unavailable.", true) return end
+    showText("Avatar IDs | " .. (original and "Before" or "After") .. " @" .. snapshot.Username, idReport(snapshot))
 end)
 connect(copyButton.Activated, function()
     local scriptText = exportScript()
