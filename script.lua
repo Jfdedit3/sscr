@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.14"
+local VERSION = "0.0.0.0.15"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -1181,9 +1181,9 @@ local function clearPreview()
     world:ClearAllChildren()
     focus, distance, previewDrag = nil, nil, nil
     previewBounds, previewZoom = nil, 1
-    -- Keep the searched avatar when switching to Before so the comparison
-    -- does not discard the target's export or favorite data.
-    if not state.compareOriginal or state.stopped then state.previewSnapshot = nil end
+    -- A render reset must not erase the selected target's description or
+    -- animation IDs. Explicit new searches invalidate the search cache instead.
+    if state.stopped then state.previewSnapshot = nil end
 end
 state.clearPreview = clearPreview
 local function updateCamera()
@@ -1533,10 +1533,20 @@ end
 local function playViewportAnimation(model,rig,mode,assetId,alive,report,onTrack)
     if state.settings and state.settings.safeMode then report("Safe Mode: animations disabled",false) return end
     local fallback=defaults[rig.Name] and defaults[rig.Name][mode]
-    local candidates={}
-    local id=tonumber(tostring(assetId or ""):match("%d+"))
-    if id and id>0 then table.insert(candidates,id) end
-    if fallback and fallback~=id then table.insert(candidates,fallback) end
+    local candidates,seen={},{}
+    local function add(value,source)
+        local id=tonumber(tostring(value or ""):match("%d+"))
+        if id and id>0 and not seen[id] then
+            seen[id]=true
+            table.insert(candidates,{id=id,source=source})
+        end
+    end
+    if type(assetId)=="table" then
+        for _,entry in ipairs(assetId) do add(entry.id,entry.source) end
+    else
+        add(assetId,"avatar")
+    end
+    add(fallback,"standard")
     if #candidates==0 then report("Animation unavailable for "..rig.Name,false) return end
     task.spawn(function()
         if not alive() then return end
@@ -1546,9 +1556,12 @@ local function playViewportAnimation(model,rig,mode,assetId,alive,report,onTrack
             log("WARN","PREVIEW_ANIM","Rig setup failed",animator)
             return
         end
-        for _,candidate in ipairs(candidates) do
+        for _,entry in ipairs(candidates) do
             if not alive() then return end
-            report("Loading "..mode.." | "..candidate,false)
+            local candidate=entry.id
+            local source=entry.source or "avatar"
+            if candidate==fallback then source="standard" end
+            report("Loading "..mode.." | "..candidate.." ("..source..")",false)
             local anim=Instance.new("Animation")
             anim.Name="SSCRViewport_"..mode
             anim.AnimationId="rbxassetid://"..candidate
@@ -1568,9 +1581,9 @@ local function playViewportAnimation(model,rig,mode,assetId,alive,report,onTrack
                     task.wait(.15)
                     if alive() and track.IsPlaying and (track.TimePosition~=start or track.Length<.2) then
                         log("INFO","PREVIEW_ANIM","Playing",mode,candidate,"length="..string.format("%.3f",track.Length),
-                            "time="..string.format("%.3f",track.TimePosition),candidate==fallback and "standard" or "avatar")
-                        if onTrack then onTrack(track) end
-                        report(mode.." | "..candidate..(candidate==fallback and " (standard)" or ""),true)
+                            "time="..string.format("%.3f",track.TimePosition),source)
+                        if onTrack then onTrack(track,candidate,source) end
+                        report(mode.." | "..candidate.." ("..source..")",true)
                         return
                     end
                     err="Track did not advance"
@@ -1589,33 +1602,80 @@ local function playViewportAnimation(model,rig,mode,assetId,alive,report,onTrack
     end)
 end
 
-local function startPreviewIdle(model,rig,id,epoch)
-    playViewportAnimation(model,rig,"idle",id,function()
-        return not state.stopped and epoch==previewEpoch and model.Parent==world
-    end,function(message,playing)
-        hint.Text=playing and "Idle animation | Drag to rotate" or message
-    end,function(track) state.previewIdleTrack=track end)
+-- Resolve only from the displayed avatar's description and its generated rig.
+-- Never use LocalPlayer.Character.Animate or the applied clone for an After preview.
+local function resolvePreviewIdle(model,desc,rig,snapshot,owner)
+    local candidates,seen={},{}
+    local function add(value,source)
+        local id=tonumber(tostring(value or ""):match("%d+"))
+        if id and id>0 and not seen[id] then
+            seen[id]=true
+            table.insert(candidates,{id=id,source=source})
+        end
+    end
+    add(desc.IdleAnimation,"profile")
+    if snapshot and snapshot.AnimationIds then
+        add(snapshot.AnimationIds.idle,"saved outfit")
+    end
+    local animate=model:FindFirstChild("Animate")
+    local folder=animate and animate:FindFirstChild("idle")
+    if folder then
+        local animations={}
+        for _,obj in ipairs(folder:GetDescendants()) do
+            if obj:IsA("Animation") then table.insert(animations,obj) end
+        end
+        if folder:IsA("Animation") then table.insert(animations,folder) end
+        table.sort(animations,function(a,b)
+            local wa,wb=a:FindFirstChild("Weight"),b:FindFirstChild("Weight")
+            local x=wa and wa:IsA("NumberValue") and wa.Value or 1
+            local y=wb and wb:IsA("NumberValue") and wb.Value or 1
+            if x==y then return a.Name<b.Name end
+            return x>y
+        end)
+        for _,anim in ipairs(animations) do add(anim.AnimationId,"generated rig") end
+    end
+    local fallback=defaults[rig.Name] and defaults[rig.Name].idle
+    add(fallback,"standard")
+    local ids={}
+    for _,entry in ipairs(candidates) do table.insert(ids,tostring(entry.id)..":"..entry.source) end
+    log("INFO","PREVIEW_IDLE","Avatar @"..owner,"description="..tostring(desc.IdleAnimation),"candidates="..table.concat(ids,","))
+    return candidates
 end
 
-local function requestPreview()
+local function startPreviewIdle(model,rig,candidates,epoch,owner)
+    playViewportAnimation(model,rig,"idle",candidates,function()
+        return not state.stopped and epoch==previewEpoch and model.Parent==world
+    end,function(message,playing)
+        hint.Text=message
+    end,function(track,assetId,source)
+        state.previewIdleTrack=track
+        log("INFO","PREVIEW_IDLE","Showing @"..owner,"assetId="..assetId,"source="..source)
+    end)
+end
+
+local function requestPreview(forceSearch)
     local query = input.Text:match("^%s*(.-)%s*$"):gsub("^@", "")
     if query == "" then
         if state.compareOriginal then query = player.Name else setStatus("Enter a username or UserId.", true) return end
     end
+    local compareOriginal = state.compareOriginal==true
+    -- Capture the matching target before clearing the old mannequin.
+    local snapshot=not compareOriginal and not forceSearch and inspectedSnapshot() or nil
+    if snapshot then snapshot=copySnapshot(snapshot) end
+    if forceSearch and not compareOriginal then state.previewSnapshot=nil end
     if state.openEmbeddedPreview then state.openEmbeddedPreview() else openModal("3D preview - loading...", true) end
     hint.Text = "Loading avatar..."
     local epoch = previewEpoch
-    local compareOriginal = state.compareOriginal
     task.spawn(function()
         local desc, model
         local ok, err = pcall(function()
-            local snapshot = inspectedSnapshot()
             local rig
             local name, userId
             if compareOriginal then
                 local h = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
                 assert(h, "Original character unavailable")
                 desc, rig, name = h:GetAppliedDescription(), h.RigType, player.Name .. " (original)"
+                userId=player.UserId
             elseif snapshot and (query:lower() == snapshot.Username:lower() or query == tostring(snapshot.UserId)) then
                 desc, rig, name = restoreDescription(snapshot), Enum.HumanoidRigType[snapshot.RigType], snapshot.Username
                 userId = snapshot.UserId
@@ -1629,13 +1689,19 @@ local function requestPreview()
                 if infoOk and info.playerAvatarType == "R6" then rig = Enum.HumanoidRigType.R6 end
             end
             if state.stopped or epoch ~= previewEpoch then return end
+            local captured
             if not compareOriginal and userId then
-                state.previewSnapshot=capture(desc,name,userId,rig)
-                updateFavoriteButton()
+                captured=capture(desc,name,userId,rig)
             end
             safeDescription(desc)
             model = Players:CreateHumanoidModelFromDescriptionAsync(desc, rig)
             if state.stopped or epoch ~= previewEpoch then return end
+            local idleCandidates=resolvePreviewIdle(model,desc,rig,snapshot,name)
+            if captured then
+                captured.AnimationIds=snapshot and snapshot.AnimationIds and copySnapshot(snapshot.AnimationIds) or nil
+                state.previewSnapshot=captured
+                updateFavoriteButton()
+            end
             local assembled, reason=assemblePreview(model)
             if not assembled then
                 model:Destroy()
@@ -1687,7 +1753,7 @@ local function requestPreview()
             if not state.openEmbeddedPreview then modalTitle.Text = "3D preview @" .. name end
             hint.Text = "Drag to rotate"
             if state.onPreview then state.onPreview(name, rig, desc) end
-            startPreviewIdle(model,rig,desc.IdleAnimation,epoch)
+            startPreviewIdle(model,rig,idleCandidates,epoch,name)
             local idlePaused=nil
             previewConnection = RunService.PreRender:Connect(function(dt)
                 local visible=not state.previewIsVisible or state.previewIsVisible()
@@ -2020,9 +2086,10 @@ do
         state.draftSnapshot=nil
         state.compareOriginal=false
         compare.Text=tr("Before","Avant")
-        requestPreview()
+        requestPreview(true)
     end
     connect(search.Activated,searchAvatar)
+    state.searchAvatar=searchAvatar
     state.onApplied=function(snapshot)
         details.Text="@"..snapshot.Username
         info.Text=snapshot.RigType.." | "..#snapshot.Accessories.." "..tr("accessories","accessoires")
@@ -2844,7 +2911,12 @@ connect(applyButton.Activated, function()
     local snapshot=inspectedSnapshot()
     task.spawn(loadAvatar,snapshot and copySnapshot(snapshot) or input.Text)
 end)
-connect(input.FocusLost, function(enterPressed) if enterPressed then state.draftSnapshot=nil state.compareOriginal=false requestPreview() end end)
+connect(input.FocusLost, function(enterPressed)
+    if enterPressed then
+        if state.searchAvatar then state.searchAvatar()
+        else state.draftSnapshot=nil state.compareOriginal=false requestPreview(true) end
+    end
+end)
 connect(restoreButton.Activated, function()
     state.version = state.version + 1
     state.selectedSnapshot = nil
