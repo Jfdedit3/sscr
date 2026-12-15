@@ -504,47 +504,44 @@ local function loadAvatar(target)
                 object.Enabled = true
             end
         end
+        -- Keep the local model aligned to the actual character, not a second floor raycast.
+        -- An incorrect ground hit can put the visual model below the map.
         local function standingHeight(h, r, rig)
             local height = h.HipHeight + r.Size.Y / 2
             if h.RigType == Enum.HumanoidRigType.R6 then
                 local leg = rig:FindFirstChild("Left Leg")
                 height = height + (leg and leg.Size.Y or 2)
             end
-            return height
+            return math.max(0, height)
         end
         local visualHeight = standingHeight(visualHumanoid, visualRoot, model)
         local originalHeight = standingHeight(humanoid, root, character)
-        local baseOffset = visualHeight - originalHeight
-        local rayParams = RaycastParams.new()
-        rayParams.FilterType = Enum.RaycastFilterType.Exclude
-        rayParams.FilterDescendantsInstances = {character, model}
-        rayParams.IgnoreWater, rayParams.RespectCanCollide = true, true
-        local function followCharacter()
-            if not root.Parent or player.Character ~= character then return end
-            local movementState = humanoid:GetState()
-            local grounded = humanoid.FloorMaterial ~= Enum.Material.Air and not humanoid.Sit
-                and movementState ~= Enum.HumanoidStateType.Jumping and movementState ~= Enum.HumanoidStateType.Freefall
-                and movementState ~= Enum.HumanoidStateType.Climbing and movementState ~= Enum.HumanoidStateType.Swimming
-            local y = root.Position.Y + baseOffset
-            if grounded then
-                local hit = workspace:Raycast(root.Position + Vector3.new(0, 1, 0),
-                    Vector3.new(0, -(originalHeight + 3), 0), rayParams)
-                if hit then y = hit.Position.Y + visualHeight + 0.025 end
-            end
+        local baseOffset = math.clamp(visualHeight - originalHeight, -4, 4)
+        local pivotOffset = visualRoot.CFrame:ToObjectSpace(model:GetPivot())
+        local function desiredRootFrame()
             local look = root.CFrame.LookVector
             local direction = Vector3.new(look.X, 0, look.Z)
             if direction.Magnitude < 0.001 then direction = Vector3.new(0, 0, -1) end
-            local position = Vector3.new(root.Position.X, y, root.Position.Z)
-            visualRoot.CFrame = CFrame.lookAt(position, position + direction.Unit)
+            local offset = humanoid.Sit and 0 or baseOffset
+            local position = root.Position + Vector3.new(0, offset, 0)
+            return CFrame.lookAt(position, position + direction.Unit)
         end
-        local originalRootFrame = visualRoot.CFrame
-        followCharacter()
-        local initialRootFrame = visualRoot.CFrame
-        visualRoot.CFrame = originalRootFrame
-        local pivotOffset = originalRootFrame:ToObjectSpace(model:GetPivot())
-        model:PivotTo(initialRootFrame * pivotOffset)
+        local function followCharacter()
+            if not root.Parent or not model.Parent or player.Character ~= character then return end
+            visualRoot.CFrame = desiredRootFrame()
+        end
+        model:PivotTo(desiredRootFrame() * pivotOffset)
         model.Parent = workspace
         state.model = model
+        -- Never target the local visual rig with the player's camera.
+        local function checkCamera()
+            local camera = workspace.CurrentCamera
+            local subject = camera and camera.CameraSubject
+            if subject and subject:IsDescendantOf(model) and humanoid.Parent then
+                camera.CameraSubject = humanoid
+            end
+        end
+        checkCamera()
         connect(model.DescendantAdded, function(object)
             if object:IsA("BasePart") then
                 preparePart(object)
@@ -577,23 +574,10 @@ local function loadAvatar(target)
             return nil
         end
         getTrack("idle")
-        local sharedStatus = "Shared idle unavailable"
-        local originalAnimator = humanoid:FindFirstChildOfClass("Animator")
-        if humanoid.RigType ~= visualHumanoid.RigType then sharedStatus = "Shared idle: R6/R15 mismatch"
-        elseif originalAnimator and state.tracks.idle then
-            local animation = Instance.new("Animation")
-            animation.Name, animation.AnimationId, animation.Parent = "AvatarSharedIdle", animationIds.idle, character
-            state.sharedAnimation = animation
-            local sharedOk, track = pcall(function() return originalAnimator:LoadAnimation(animation) end)
-            if sharedOk then
-                track.Looped, track.Priority = true, Enum.AnimationPriority.Action
-                state.sharedTrack, sharedStatus = track, "Shared idle enabled"
-            else animation:Destroy() state.sharedAnimation = nil warn(tostring(track)) end
-        end
+        -- Do not load or play animations on the real character.
+        -- All custom animation tracks are confined to the visual rig.
+        local sharedStatus = "Local animations only"
         local currentAnimation
-        local function pauseShared()
-            if state.sharedTrack and state.sharedTrack.IsPlaying then state.sharedTrack:Stop(0.15) end
-        end
         local function play(name, speed)
             local track = getTrack(name)
             if not track then name = "idle" track = getTrack(name) end
@@ -614,11 +598,8 @@ local function loadAvatar(target)
                 if not ok then return end
                 state.hidden[object] = original
                 object.LocalTransparencyModifier = 1
-                connect(object:GetPropertyChangedSignal("LocalTransparencyModifier"), function()
-                    if object.Parent and state.hidden[object] ~= nil and object.LocalTransparencyModifier ~= 1 then
-                        object.LocalTransparencyModifier = 1
-                    end
-                end, true)
+                -- Camera transparency is reconciled in the render callback,
+                -- avoiding recursive property-change feedback with the native camera.
             end
         end
         for _, object in ipairs(character:GetDescendants()) do hide(object) end
@@ -627,11 +608,14 @@ local function loadAvatar(target)
         play("idle")
         local lastFirstPerson, elapsed, lastRevision = nil, 0, -1
         connect(RunService.PreRender, function(dt)
-            if not root.Parent or not model.Parent or player.Character ~= character then pauseShared() return end
+            if not root.Parent or not model.Parent or player.Character ~= character then return end
+            checkCamera()
             local movementState = humanoid:GetState()
-            local grounded = humanoid.FloorMaterial ~= Enum.Material.Air and not humanoid.Sit
-                and movementState ~= Enum.HumanoidStateType.Jumping and movementState ~= Enum.HumanoidStateType.Freefall
-                and movementState ~= Enum.HumanoidStateType.Climbing and movementState ~= Enum.HumanoidStateType.Swimming
+            for object in pairs(state.hidden) do
+                if object.Parent and object.LocalTransparencyModifier ~= 1 then
+                    object.LocalTransparencyModifier = 1
+                end
+            end
             local camera, head = workspace.CurrentCamera, character:FindFirstChild("Head")
             local firstPerson = not not (camera and head and (camera.CFrame.Position - head.Position).Magnitude < 1)
             if firstPerson ~= lastFirstPerson then
@@ -650,7 +634,6 @@ local function loadAvatar(target)
                 currentAnimation = nil
             end
             if humanoid.Health <= 0 then
-                pauseShared()
                 for _, track in pairs(state.tracks) do if track.IsPlaying then track:Stop(0.15) end end
                 return
             end
@@ -659,7 +642,6 @@ local function loadAvatar(target)
             local moving = humanoid.MoveDirection.Magnitude > 0.05
             if state.animationMode ~= "auto" then
                 play(state.animationMode, 1)
-                pauseShared()
                 return
             end
             if humanoid.Sit then play("sit")
@@ -671,18 +653,6 @@ local function loadAvatar(target)
             elseif moving and speed > 0.5 then
                 if speed > 10 then play("run", math.clamp(speed / 16, 0.2, 3)) else play("walk", math.clamp(speed / 8, 0.2, 3)) end
             else play("idle") end
-            local standing = movementState == Enum.HumanoidStateType.Running
-                or movementState == Enum.HumanoidStateType.RunningNoPhysics or movementState == Enum.HumanoidStateType.Landed
-            local localIdle = state.tracks.idle
-            if state.sharedTrack and localIdle and localIdle.IsPlaying and grounded and standing
-                and not humanoid.PlatformStand and not moving and speed < 0.75 and currentAnimation == "idle" then
-                local shared = state.sharedTrack
-                if not shared.IsPlaying then
-                    shared:Play(0.2, 1, 1)
-                    if shared.Length > 0 then shared.TimePosition = localIdle.TimePosition % shared.Length end
-                end
-                shared:AdjustSpeed(localIdle.Speed)
-            else pauseShared() end
         end, true)
         snapshot.AnimationIds = animationIds
         state.selectedSnapshot = snapshot
