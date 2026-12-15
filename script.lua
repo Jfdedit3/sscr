@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.3"
+local VERSION = "0.0.0.0.4"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -1030,7 +1030,7 @@ local function updateCamera()
         math.cos(yaw) * distance), focus)
 end
 local function closeModal()
-    clearPreview()
+    if not state.openEmbeddedPreview then clearPreview() end
     modal.Visible = false
 end
 connect(modalClose.Activated, closeModal)
@@ -1055,14 +1055,18 @@ connect(UserInputService.InputEnded, function(event)
     if event == previewDrag then previewDrag = nil end
 end)
 local function openModal(titleText, is3D)
-    clearPreview()
+    if not state.openEmbeddedPreview then clearPreview() end
     for _, child in ipairs(list:GetChildren()) do
         if child:IsA("GuiObject") then child:Destroy() end
     end
     modalTitle.Text = titleText
     list.CanvasPosition = Vector2.zero
     list.Visible = not is3D
-    viewport.Visible, rotateButton.Visible, hint.Visible = is3D, is3D, is3D
+    if not state.openEmbeddedPreview then
+        viewport.Visible, rotateButton.Visible, hint.Visible = is3D, is3D, is3D
+    else
+        rotateButton.Visible = false
+    end
     modal.Visible = true
 end
 local function rowButton(text, callback)
@@ -1169,7 +1173,7 @@ local function requestPreview()
             distance = math.max(3, distance)
             yaw = math.pi
             updateCamera()
-            modalTitle.Text = "3D preview @" .. name
+            if not state.openEmbeddedPreview then modalTitle.Text = "3D preview @" .. name end
             hint.Text = "Drag to rotate"
             if state.onPreview then state.onPreview(name, rig, desc) end
             previewConnection = RunService.PreRender:Connect(function(dt)
@@ -1179,7 +1183,7 @@ local function requestPreview()
         if desc then desc:Destroy() end
         if model and (not ok or state.stopped or epoch ~= previewEpoch) then model:Destroy() end
         if not ok and not state.stopped and epoch == previewEpoch then
-            modalTitle.Text = "Preview failed"
+            if not state.openEmbeddedPreview then modalTitle.Text = "Preview failed" end
             hint.Text = tostring(err):match("[^\n]+$") or "Unable to load avatar"
             if state.onPreviewError then state.onPreviewError(hint.Text) end
             warn("[Avatar Changer] Preview: " .. tostring(err))
@@ -1323,11 +1327,25 @@ do
         tabButton[name]=btn(tabs,name,UDim2.new((i-1)/4,2,0,0),UDim2.new(1/4,-4,1,0),i==1)
     end
     local footer=paint(status,"muted")
-    footer.Position,footer.Size=UDim2.new(0,10,1,-37),UDim2.new(1,-20,0,33)
+    footer.Position,footer.Size=UDim2.new(0,10,1,-37),UDim2.new(1,-42,0,33)
     footer.TextXAlignment=Enum.TextXAlignment.Left
     local progress=paint(create("Frame",{BorderSizePixel=0,Position=UDim2.new(0,10,1,-40),
         Size=UDim2.new(1,-20,0,3)},window),"control")
     local fill=paint(create("Frame",{BorderSizePixel=0,Size=UDim2.fromScale(0,1)},progress),"accent")
+    local toast=paint(create("TextLabel",{Size=UDim2.new(1,-20,0,44),Position=UDim2.fromOffset(10,88),
+        BackgroundColor3=Color3.fromRGB(38,42,55),BorderSizePixel=0,Visible=false,
+        Text="",TextWrapped=true,Font=Enum.Font.GothamMedium,TextSize=12,ZIndex=30},window),"control")
+    corner(toast)
+    local toastRevision=0
+    local function notify(message,failed)
+        toastRevision=toastRevision+1
+        local rev=toastRevision
+        toast.Text=message
+        toast.BackgroundColor3=failed and Color3.fromRGB(142,49,66) or palette().accent
+        toast.TextColor3=Color3.new(1,1,1)
+        toast.Visible=not minimized
+        task.delay(3,function() if not state.stopped and rev==toastRevision then toast.Visible=false end end)
+    end
     local resizeGrip=btn(window,"/",UDim2.new(1,-24,1,-22),UDim2.fromOffset(22,20))
     resizeGrip.Active=true
     local resizing,startSize,startPoint
@@ -1344,19 +1362,23 @@ do
         end
     end)
     connect(UserInputService.InputEnded,function(e)
-        if resizing==e then resizing=nil saveUI() end
+        local changed = resizing==e
+        if changed then resizing=nil end
         if e.UserInputType==Enum.UserInputType.MouseButton1 or e.UserInputType==Enum.UserInputType.Touch then
             if not minimized then
-                settings.x,settings.y=window.Position.X.Offset,window.Position.Y.Offset
-                clampWindow()
-                if settings.remember then saveUI() end
+                changed = changed or settings.x~=window.Position.X.Offset or settings.y~=window.Position.Y.Offset
+                if changed then
+                    settings.x,settings.y=window.Position.X.Offset,window.Position.Y.Offset
+                    clampWindow()
+                    if settings.remember then saveUI() end
+                end
             end
         end
     end)
     local function toggleMin()
         minimized=not minimized
         tabs.Visible,pages.Visible,footer.Visible,progress.Visible,resizeGrip.Visible=not minimized,not minimized,not minimized,not minimized,not minimized
-        if minimized then window.Size=UDim2.fromOffset(settings.width,42) else clampWindow() end
+        if minimized then toast.Visible=false window.Size=UDim2.fromOffset(settings.width,42) else clampWindow() end
         minimize.Text=minimized and "+" or "-"
     end
     connect(minimize.Activated,toggleMin)
@@ -1446,8 +1468,13 @@ do
         details.Text="@"..name
         info.Text=rig.Name.." | "..#desc:GetAccessories(true).." "..tr("accessories","accessoires")
         fill.Size=UDim2.fromScale(1,1)
+        hint.Text=tr("Drag to rotate","Glisser pour tourner")
     end
-    state.onPreviewError=function(message) fill.Size=UDim2.fromScale(0,1) log("WARN","PREVIEW",message) end
+    state.onPreviewError=function(message)
+        fill.Size=UDim2.fromScale(0,1)
+        log("WARN","PREVIEW",message)
+        notify(message,true)
+    end
     local function searchAvatar()
         state.compareOriginal=false
         compare.Text=tr("Before","Avant")
@@ -1465,8 +1492,10 @@ do
     end
     state.onStatus=function(message,failed)
         local lower=message:lower()
-        local p=failed and 0 or lower:find("loading",1,true) and .25 or 1
+        local loading=lower:find("loading",1,true) or lower:find("checking",1,true)
+        local p=failed and 0 or loading and .25 or 1
         fill.Size=UDim2.fromScale(p,1)
+        if not loading then notify(message,failed) end
     end
     -- Library page with filtering, sorting and lazy Roblox thumbnail URLs.
     local lib=page.Library
@@ -1481,6 +1510,8 @@ do
     local showingFavorites,alphabetical=true,false
     local function renderLibrary()
         clearRows(cards)
+        paint(fav,showingFavorites and "accent" or "control")
+        paint(hist,showingFavorites and "control" or "accent")
         local source=showingFavorites and library.favorites or library.history
         local entries=table.clone(source)
         if alphabetical then table.sort(entries,function(x,y) return x.Username:lower()<y.Username:lower() end) end
@@ -1498,6 +1529,9 @@ do
             end
         end
         if #entries==0 then row(cards,tr("No avatars","Aucun avatar"),function() end) end
+        if #entries>0 then
+            row(cards,tr("Manage / clear list","Gerer / vider la liste"),function() showLibrary(showingFavorites) end)
+        end
         recolor()
     end
     connect(filter:GetPropertyChangedSignal("Text"),renderLibrary)
@@ -1552,7 +1586,7 @@ do
                     return game:HttpGet("https://raw.githubusercontent.com/Jfdedit3/sscr/main/script.lua?t="..os.time())
                 end)
                 if state.stopped then return end
-                local latest=ok and source:match('local VERSION = "([%d%.]+)"')
+                local latest=ok and type(source)=="string" and source:match('local VERSION = "([%d%.]+)"')
                 if not latest then setStatus(tr("Update check failed","Verification impossible"),true)
                 elseif latest==VERSION then setStatus(tr("Up to date","A jour").." | "..VERSION)
                 else setStatus(tr("GitHub version: ","Version GitHub : ")..latest.." | "..tr("Reload manually","Relance manuelle")) end
@@ -1642,7 +1676,10 @@ do
         restoreButton.Text=tr("Restore","Restaurer")
         saveButton.Text=tr("Save Lua","Sauver Lua")
         copyButton.Text=tr("Copy Lua","Copier Lua")
-        idsButton.Text="Asset IDs"
+        idsButton.Text=tr("Asset IDs","IDs objets")
+        assets.Text=tr("Assets","Objets")
+        animationButton.Text=state.animationMode=="auto" and "Animations" or "Anim: "..state.animationMode
+        compare.Text=state.compareOriginal and tr("After","Apres") or tr("Before","Avant")
         fav.Text=tr("Favorites","Favoris")
         hist.Text=tr("History","Historique")
         filter.PlaceholderText=tr("Search avatars...","Chercher...")
@@ -1651,7 +1688,6 @@ do
         clearLog.Text=tr("Clear","Effacer")
     end
     -- Keep embedded preview independent from the modal used by lists.
-    local oldClose=closeModal
     state.localize()
     autoRotate=settings.rotate
     recolor()
