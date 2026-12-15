@@ -1,4 +1,4 @@
-local SOURCE = [[
+local SOURCE = [=[
 return function(INITIAL_SNAPSHOT, ENGINE_SOURCE)
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.9"
+local VERSION = "0.0.0.0.10"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -74,6 +74,7 @@ function state:Stop()
     self.stopped = true
     self.version = self.version + 1
     self.selectedSnapshot = nil
+    if self.clearExtraPreview then self.clearExtraPreview() end
     if self.clearPreview then self.clearPreview() end
     self:ClearAvatar()
     for _, c in ipairs(self.connections) do c:Disconnect() end
@@ -344,6 +345,17 @@ local function owningPart(attachment)
     while parent and not parent:IsA("BasePart") do parent = parent.Parent end
     return parent
 end
+local function copySnapshot(snap)
+    return HttpService:JSONDecode(HttpService:JSONEncode(snap))
+end
+local function safeDescription(desc)
+    if state.settings and state.settings.safeMode then
+        desc:SetAccessories({},true)
+        for _,c in ipairs(desc:GetChildren()) do
+            if c:IsA("AccessoryDescription") then c:Destroy() end
+        end
+    end
+end
 local function loadAvatar(target)
     if type(target) == "string" then
         target = target:match("^%s*(.-)%s*$"):gsub("^@", "")
@@ -384,6 +396,7 @@ local function loadAvatar(target)
         log("INFO", "REAL", "Before model creation", "rig=" .. humanoid.RigType.Name, "position=" .. vec(root.Position),
             "velocity=" .. vec(root.AssemblyLinearVelocity), "state=" .. humanoid:GetState().Name, "hip=" .. humanoid.HipHeight)
         log("INFO", "MODEL", "Creating rig", rigType.Name)
+        safeDescription(description)
         model = Players:CreateHumanoidModelFromDescriptionAsync(description, rigType)
         log("INFO", "MODEL", "Created", "descendants=" .. #model:GetDescendants())
         if cancelled() or player.Character ~= character then model:Destroy() model = nil return end
@@ -767,6 +780,7 @@ local function loadAvatar(target)
         if not animator then animator = Instance.new("Animator") animator.Parent = visualHumanoid end
         local failedAnimations = {}
         local function getTrack(name)
+            if state.settings and state.settings.safeMode then return nil end
             if state.tracks[name] then return state.tracks[name] end
             if failedAnimations[name] or not animationIds[name] then return nil end
             local animation = Instance.new("Animation")
@@ -790,6 +804,11 @@ local function loadAvatar(target)
         local sharedStatus = "Local only | " .. VERSION
         local currentAnimation
         local function play(name, speed)
+            if state.settings and state.settings.safeMode then
+                if currentAnimation and state.tracks[currentAnimation] then state.tracks[currentAnimation]:Stop(.15) end
+                currentAnimation=nil
+                return
+            end
             local track = getTrack(name)
             if not track then name = "idle" track = getTrack(name) end
             if not track then return end
@@ -952,7 +971,7 @@ end
 
 local function inspectedSnapshot()
     local query = input.Text:match("^%s*(.-)%s*$"):gsub("^@", ""):lower()
-    for _, snap in ipairs({state.previewSnapshot or false, state.selectedSnapshot or false}) do
+    for _, snap in ipairs({state.draftSnapshot or false, state.previewSnapshot or false, state.selectedSnapshot or false}) do
         if snap and (query == snap.Username:lower() or query == tostring(snap.UserId)) then return snap end
     end
     return nil
@@ -1180,6 +1199,7 @@ local function fitPreviewCamera()
 end
 connect(viewport:GetPropertyChangedSignal("AbsoluteSize"), fitPreviewCamera)
 local function closeModal()
+    if state.clearExtraPreview then state.clearExtraPreview() end
     if not state.openEmbeddedPreview then clearPreview() end
     modal.Visible = false
 end
@@ -1205,6 +1225,7 @@ connect(UserInputService.InputEnded, function(event)
     if event == previewDrag then previewDrag = nil end
 end)
 local function openModal(titleText, is3D)
+    if state.clearExtraPreview then state.clearExtraPreview() end
     if not state.openEmbeddedPreview then clearPreview() end
     for _, child in ipairs(list:GetChildren()) do
         if child:IsA("GuiObject") then child:Destroy() end
@@ -1404,7 +1425,7 @@ local function requestPreview()
     task.spawn(function()
         local desc, model
         local ok, err = pcall(function()
-            local snapshot = state.selectedSnapshot
+            local snapshot = inspectedSnapshot()
             local rig
             local name, userId
             if compareOriginal then
@@ -1424,12 +1445,13 @@ local function requestPreview()
                 if infoOk and info.playerAvatarType == "R6" then rig = Enum.HumanoidRigType.R6 end
             end
             if state.stopped or epoch ~= previewEpoch then return end
-            model = Players:CreateHumanoidModelFromDescriptionAsync(desc, rig)
-            if state.stopped or epoch ~= previewEpoch then return end
             if not compareOriginal and userId then
                 state.previewSnapshot=capture(desc,name,userId,rig)
                 updateFavoriteButton()
             end
+            safeDescription(desc)
+            model = Players:CreateHumanoidModelFromDescriptionAsync(desc, rig)
+            if state.stopped or epoch ~= previewEpoch then return end
             local assembled, reason=assemblePreview(model)
             if not assembled then
                 model:Destroy()
@@ -1508,7 +1530,7 @@ end)
 do
     local configPath = "sscr_studio_settings.json"
     local defaultsUI = {lang="en", theme="dark", accent="violet", compact=false,
-        rotate=true, remember=true, respawn=true, debug=true, groundSnap=true, shortcut="RightShift",
+        rotate=true, remember=true, respawn=true, debug=true, groundSnap=true, safeMode=false, shortcut="RightShift",
         width=460, height=610, x=40, y=80}
     local settings = table.clone(defaultsUI)
     local storedUI = env.SSCRStudioSettings
@@ -1623,13 +1645,13 @@ do
     local minimized=false
     local tabs=frame(window,UDim2.fromOffset(10,45),UDim2.new(1,-20,0,34))
     local pages=frame(window,UDim2.fromOffset(10,88),UDim2.new(1,-20,1,-127))
-    local names={"Avatar","Library","Settings","Logs"}
+    local names={"Avatar","Editor","Library","Settings","Logs"}
     local page, tabButton = {}, {}
     local active="Avatar"
     for i,name in ipairs(names) do
         page[name]=frame(pages,UDim2.new(),UDim2.fromScale(1,1))
         page[name].Visible=i==1
-        tabButton[name]=btn(tabs,name,UDim2.new((i-1)/4,2,0,0),UDim2.new(1/4,-4,1,0),i==1)
+        tabButton[name]=btn(tabs,name,UDim2.new((i-1)/#names,2,0,0),UDim2.new(1/#names,-4,1,0),i==1)
     end
     local footer=paint(status,"muted")
     footer.Position,footer.Size=UDim2.new(0,10,1,-37),UDim2.new(1,-42,0,33)
@@ -1759,6 +1781,7 @@ do
     local assets=btn(a,"Assets",UDim2.new(1,-70,1,-144),UDim2.fromOffset(70,24))
     details.Size=UDim2.new(1,-76,0,24)
     connect(assets.Activated,function()
+        if state.showAssets then state.showAssets() return end
         local snap,err,original=visibleAssetSnapshot()
         if not snap then setStatus(err or tr("Avatar unavailable.","Avatar indisponible."),true) return end
         local side=original and tr("Before","Avant") or tr("After","Apres")
@@ -1801,6 +1824,7 @@ do
         notify(message,true)
     end
     local function searchAvatar()
+        state.draftSnapshot=nil
         state.compareOriginal=false
         compare.Text=tr("Before","Avant")
         requestPreview()
@@ -1809,7 +1833,7 @@ do
     state.onApplied=function(snapshot)
         details.Text="@"..snapshot.Username
         info.Text=snapshot.RigType.." | "..#snapshot.Accessories.." "..tr("accessories","accessoires")
-        if active=="Avatar" then searchAvatar() end
+        if active=="Avatar" then state.compareOriginal=false compare.Text=tr("Before","Avant") requestPreview() end
     end
     state.onRestored=function()
         state.compareOriginal=true
@@ -1901,6 +1925,31 @@ do
         toggle("respawn","Restore after respawn","Restaurer apres respawn")
         toggle("debug","Verbose motion logs","Logs mouvement")
         toggle("groundSnap","Ground alignment","Alignement au sol")
+        row(settingsList,tr("Safe mode (no accessories or animations)","Mode sur (sans accessoires ni animations)")..": "..(settings.safeMode and "ON" or "OFF"),function()
+            settings.safeMode=not settings.safeMode
+            saveUI()
+            if state.selectedSnapshot then task.spawn(loadAvatar,copySnapshot(state.selectedSnapshot)) end
+            renderSettings()
+        end)
+        row(settingsList,tr("Reset settings","Reinitialiser les reglages"),function()
+            openModal(tr("Reset settings?","Reinitialiser les reglages ?"),false)
+            rowButton(tr("Confirm reset","Confirmer"),function()
+                local wasSafe=settings.safeMode
+                for k,v in pairs(defaultsUI) do settings[k]=v end
+                autoRotate=settings.rotate
+                clampWindow()
+                saveUI()
+                state.localize()
+                closeModal()
+                renderSettings()
+                if wasSafe and state.selectedSnapshot then task.spawn(loadAvatar,copySnapshot(state.selectedSnapshot)) end
+                setStatus(tr("Settings reset.","Reglages reinitialises."))
+            end)
+            rowButton(tr("Cancel","Annuler"),closeModal)
+        end)
+        row(settingsList,tr("Performance monitor","Moniteur de performances"),function()
+            if state.showPerformance then state.showPerformance() end
+        end)
         row(settingsList,tr("Shortcut","Raccourci")..": "..settings.shortcut,function()
             local keys={"RightShift","RightControl","F8","F10"}
             settings.shortcut=keys[(table.find(keys,settings.shortcut) or 1)%#keys+1]
@@ -1983,10 +2032,398 @@ do
         timer=timer+dt
         if timer>.5 then timer=0 if rendered~=logRevision then renderLogs() end end
     end)
+
+    -- Outfit Studio: isolated draft and bounded history.
+    do
+        local editor=scroll(page.Editor,UDim2.new(),UDim2.fromScale(1,1))
+        local undo,redo,presets={},{},{}
+        local presetPath="sscr_outfit_presets.json"
+        local marketplace=game:GetService("MarketplaceService")
+        local stats=game:GetService("Stats")
+        local metadata={}
+        local function validated(snap)
+            assert(type(snap)=="table" and snap.Version==1,"Invalid snapshot version")
+            assert(type(snap.Username)=="string" and #snap.Username<=64,"Invalid username")
+            assert(type(snap.UserId)=="number" and snap.UserId>=1 and snap.UserId%1==0,"Invalid UserId")
+            assert(snap.RigType=="R6" or snap.RigType=="R15","Invalid rig")
+            assert(type(snap.Properties)=="table" and type(snap.Accessories)=="table" and #snap.Accessories<=100,"Invalid outfit")
+            assert(type(snap.Children or {})=="table" and #(snap.Children or {})<=150,"Invalid children")
+            for _,child in ipairs(snap.Children or {}) do
+                assert(child.ClassName=="AccessoryDescription" or child.ClassName=="BodyPartDescription","Invalid child class")
+            end
+            local d=restoreDescription(snap) d:Destroy()
+            return snap
+        end
+        local saved=env.SSCRPresets
+        if type(readfile)=="function" then
+            local ok,data=pcall(function()
+                local raw=readfile(presetPath) assert(#raw<=2000000,"Presets too large")
+                return HttpService:JSONDecode(raw)
+            end)
+            if ok then saved=data end
+        end
+        if type(saved)=="table" then
+            for _,p in ipairs(saved) do
+                if #presets>=30 then break end
+                if type(p)=="table" and type(p.name)=="string" and type(p.snapshot)=="table" then table.insert(presets,p) end
+            end
+        end
+        local function persist()
+            env.SSCRPresets=presets
+            if type(writefile)=="function" then
+                local ok=pcall(function() writefile(presetPath,HttpService:JSONEncode(presets)) end)
+                if not ok then setStatus("Presets saved in memory only.",true) end
+            end
+        end
+        local function field(parent,placeholder,value,multiline)
+            local b=paint(create("TextBox",{Size=UDim2.new(1,-8,0,multiline and 150 or 38),
+                BackgroundColor3=palette().control,BorderSizePixel=0,Text=tostring(value or ""),
+                PlaceholderText=placeholder,ClearTextOnFocus=false,MultiLine=multiline or false,
+                TextWrapped=multiline or false,Font=Enum.Font.Gotham,TextSize=13,
+                TextColor3=palette().text,ZIndex=23},parent),"control")
+            corner(b) return b
+        end
+        local function guard(fn)
+            return function()
+                local ok,err=pcall(fn)
+                if not ok then setStatus(tostring(err),true) end
+            end
+        end
+        local function clipText(label,value)
+            local clip=setclipboard or toclipboard
+            if type(clip)=="function" and pcall(clip,value) then setStatus("Copied: "..label) else showText(label,value) end
+        end
+        local function original()
+            local h=player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+            assert(h,"Character unavailable")
+            local d=h:GetAppliedDescription()
+            local ok,snap=pcall(capture,d,player.Name,player.UserId,h.RigType)
+            d:Destroy() assert(ok,snap)
+            return snap
+        end
+        local function draft() return state.draftSnapshot or inspectedSnapshot() or original() end
+        local function push(stack,snap)
+            table.insert(stack,copySnapshot(snap))
+            while #stack>30 do table.remove(stack,1) end
+        end
+        local function setDraft(snap,record)
+            if record then
+                local ok,old=pcall(draft)
+                if ok then push(undo,old) end
+                table.clear(redo)
+            end
+            state.draftSnapshot=copySnapshot(snap)
+            input.Text=snap.Username
+            state.compareOriginal=false
+            compare.Text=tr("Before","Avant")
+            log("INFO","EDITOR","Draft @"..snap.Username,"accessories="..#snap.Accessories)
+        end
+        local function previewDraft()
+            closeModal()
+            state.switchTab("Avatar")
+            state.compareOriginal=false
+            compare.Text=tr("Before","Avant")
+            requestPreview()
+        end
+        local function edit(change,source)
+            local desc
+            local ok,err=pcall(function()
+                local old=source or draft()
+                desc=restoreDescription(old)
+                change(desc,old)
+                local new=capture(desc,old.Username,old.UserId,Enum.HumanoidRigType[old.RigType])
+                setDraft(new,true)
+            end)
+            if desc then desc:Destroy() end
+            if not ok then setStatus("Edit failed: "..tostring(err),true) return false end
+            setStatus("Draft updated.")
+            return true
+        end
+        local function entries(snap)
+            local out={}
+            for _,a in ipairs(unpackValue(snap.Accessories or {})) do
+                local kind=typeof(a.AccessoryType)=="EnumItem" and a.AccessoryType.Name or tostring(a.AccessoryType)
+                local cat=kind=="Hair" and "Hair" or kind=="Face" and "Face" or a.IsLayered and "Clothing" or "Accessories"
+                table.insert(out,{id=a.AssetId,kind=kind,cat=cat})
+            end
+            for _,k in ipairs({"Shirt","Pants","GraphicTShirt","Head","Torso","LeftArm","RightArm","LeftLeg","RightLeg","Face","IdleAnimation","WalkAnimation","RunAnimation","JumpAnimation","FallAnimation","ClimbAnimation","SwimAnimation","MoodAnimation"}) do
+                local id=snap.Properties[k]
+                if type(id)=="number" and id>0 then
+                    local cat=k:find("Animation") and "Animations" or (k=="Shirt" or k=="Pants" or k=="GraphicTShirt") and "Clothing" or k=="Face" and "Face" or "Body"
+                    table.insert(out,{id=id,kind=k,cat=cat,property=k})
+                end
+            end
+            return out
+        end
+        local function assetName(id)
+            if metadata[id] then return metadata[id] end
+            local ok,info=pcall(function() return marketplace:GetProductInfoAsync(id,Enum.InfoType.Asset) end)
+            if ok and type(info)=="table" and type(info.Name)=="string" then
+                local count=0 for _ in pairs(metadata) do count=count+1 end
+                if count>=250 then table.clear(metadata) end
+                metadata[id]=info.Name return info.Name
+            end
+            return tostring(id)
+        end
+        function state.showAssets()
+            local snap,err,isOriginal=visibleAssetSnapshot()
+            if not snap then setStatus(err or "Avatar unavailable",true) return end
+            local items=entries(snap)
+            local category,query="All",""
+            local function renderAssets()
+                openModal("Assets | "..(isOriginal and "Before" or "After").." @"..snap.Username,false)
+                local searchField=field(list,"Name / ID / type",query)
+                local function filterAssets() query=searchField.Text:lower() renderAssets() end
+                searchField.FocusLost:Connect(function(enter) if enter then filterAssets() end end)
+                rowButton("Category: "..category,function()
+                    local cats={"All","Hair","Face","Clothing","Accessories","Body","Animations"}
+                    category=cats[(table.find(cats,category) or 1)%#cats+1] filterAssets()
+                end)
+                rowButton("Filter / search",filterAssets)
+                rowButton("Copy all IDs",function()
+                    local ids={} for _,e in ipairs(items) do table.insert(ids,tostring(e.id)) end
+                    clipText("Asset IDs",table.concat(ids,","))
+                end)
+                rowButton("Export outfit JSON",function() clipText("Outfit JSON",HttpService:JSONEncode(snap)) end)
+                rowButton("Edit this outfit",function() setDraft(snap,true) closeModal() state.switchTab("Editor") end)
+                local pending={}
+                for _,entry in ipairs(items) do
+                    local name=metadata[entry.id] or tostring(entry.id)
+                    if (category=="All" or category==entry.cat) and (query=="" or (name.." "..entry.kind.." "..entry.id):lower():find(query,1,true)) then
+                        local b=rowButton("        "..name.." | "..entry.kind.." | "..entry.id,guard(function()
+                            openModal(entry.kind.." | "..entry.id,false)
+                            rowButton(metadata[entry.id] or tostring(entry.id),function() end)
+                            rowButton("Copy ID",function() clipText("Asset ID",tostring(entry.id)) end)
+                            rowButton("Copy catalog link",function() clipText("Catalog URL","https://www.roblox.com/catalog/"..entry.id) end)
+                            rowButton("Remove from local draft",function()
+                                if edit(function(desc)
+                                    if entry.property then desc[entry.property]=0
+                                    else
+                                        local a=desc:GetAccessories(true)
+                                        for i=#a,1,-1 do if a[i].AssetId==entry.id then table.remove(a,i) end end
+                                        desc:SetAccessories(a,true)
+                                        for _,c in ipairs(desc:GetChildren()) do
+                                            if c:IsA("AccessoryDescription") and c.AssetId==entry.id then c:Destroy() end
+                                        end
+                                    end
+                                end,snap) then previewDraft() end
+                            end)
+                            rowButton("Back",renderAssets)
+                        end))
+                        create("ImageLabel",{BackgroundTransparency=1,Position=UDim2.fromOffset(3,3),Size=UDim2.fromOffset(34,34),
+                            Image="rbxthumb://type=Asset&id="..entry.id.."&w=150&h=150",ZIndex=23},b)
+                        table.insert(pending,{entry=entry,button=b})
+                    end
+                end
+                if #pending==0 then rowButton("No matching assets",function() end) end
+                task.spawn(function()
+                    for _,p in ipairs(pending) do
+                        if state.stopped or not p.button.Parent or not modal.Visible then break end
+                        local name=assetName(p.entry.id)
+                        if p.button.Parent then p.button.Text="        "..name.." | "..p.entry.kind.." | "..p.entry.id end
+                        task.wait(.04)
+                    end
+                end)
+            end
+            renderAssets()
+        end
+        local function addAccessory()
+            openModal("Add accessory by asset ID",false)
+            local id=field(list,"Asset ID","")
+            local choices={"Hat","Hair","Face","Neck","Shoulder","Front","Back","Waist","TShirt","Shirt","Pants","Jacket","Sweater","Shorts","LeftShoe","RightShoe","DressSkirt"}
+            local i=1
+            local kindButton
+            kindButton=rowButton("Type: "..choices[i],function() i=i%#choices+1 kindButton.Text="Type: "..choices[i] end)
+            rowButton("Add to draft",guard(function()
+                local n=tonumber(id.Text) assert(n and n>0 and n%1==0,"Invalid asset ID")
+                local kind=Enum.AccessoryType[choices[i]] assert(kind,"Unsupported accessory type")
+                if edit(function(desc)
+                    local a=desc:GetAccessories(true)
+                    for _,e in ipairs(a) do assert(e.AssetId~=n,"Already present") end
+                    local item={AssetId=n,AccessoryType=kind,IsLayered=i>=9}
+                    if item.IsLayered then item.Order=#a+1 item.Puffiness=0 end
+                    table.insert(a,item) desc:SetAccessories(a,true)
+                end) then previewDraft() end
+            end))
+        end
+        local function propertiesEditor(body)
+            local snap=draft()
+            if body and snap.RigType~="R15" then setStatus("Body scales require R15.",true) return end
+            openModal(body and "Body editor (R15)" or "Classic clothing",false)
+            local keys=body and {"HeightScale","WidthScale","DepthScale","HeadScale","BodyTypeScale","ProportionScale"} or {"Shirt","Pants","GraphicTShirt"}
+            local fields={}
+            for _,k in ipairs(keys) do
+                rowButton(k,function() end)
+                fields[k]=field(list,k,snap.Properties[k] or (body and 1 or 0))
+            end
+            rowButton(body and "Save proportions" or "Save clothing (0 = remove)",guard(function()
+                if edit(function(desc)
+                    for k,f in pairs(fields) do
+                        local n=tonumber(f.Text)
+                        if body then
+                            local unit=k=="BodyTypeScale" or k=="ProportionScale"
+                            assert(n and n>=(unit and 0 or .5) and n<=(unit and 1 or 2),"Invalid "..k)
+                        else assert(n and n>=0 and n%1==0,"Invalid "..k) end
+                        desc[k]=n
+                    end
+                end) then previewDraft() end
+            end))
+        end
+        local function presetsUI()
+            openModal("Outfit presets",false)
+            local name=field(list,"Preset name","")
+            rowButton("Save current draft",guard(function()
+                local titleText=name.Text:match("^%s*(.-)%s*$")
+                assert(#titleText>0 and #titleText<=60,"Enter a preset name (1-60)")
+                for i=#presets,1,-1 do if presets[i].name==titleText then table.remove(presets,i) end end
+                table.insert(presets,1,{name=titleText,snapshot=copySnapshot(draft())})
+                while #presets>30 do table.remove(presets) end
+                persist() presetsUI()
+            end))
+            for i,p in ipairs(presets) do
+                rowButton(p.name.." | @"..tostring(p.snapshot.Username),guard(function()
+                    openModal(p.name,false)
+                    rowButton("Load as draft",guard(function() setDraft(validated(p.snapshot),true) previewDraft() end))
+                    rowButton("Delete preset",function() table.remove(presets,i) persist() presetsUI() end)
+                    rowButton("Back",presetsUI)
+                end))
+            end
+        end
+        local function importJSON()
+            openModal("Import outfit JSON",false)
+            local box=field(list,"Paste SSCR snapshot JSON","",true)
+            rowButton("Import into draft",guard(function()
+                assert(#box.Text>0 and #box.Text<=500000,"Invalid JSON size")
+                setDraft(validated(HttpService:JSONDecode(box.Text)),true)
+                previewDraft()
+            end))
+        end
+        -- Additional isolated viewports, cancelled and destroyed on dialog close.
+        local extraEpoch=0
+        local extraFrame,extraConnection
+        state.clearExtraPreview=function()
+            extraEpoch=extraEpoch+1
+            if extraConnection then extraConnection:Disconnect() extraConnection=nil end
+            if extraFrame then extraFrame:Destroy() extraFrame=nil end
+        end
+        local function extraView(parent,pos,size,snap,mode,epoch)
+            local vp=create("ViewportFrame",{Position=pos,Size=size,BackgroundColor3=palette().bg,
+                Ambient=Color3.fromRGB(180,180,180),LightColor=Color3.new(1,1,1),ZIndex=24},parent)
+            corner(vp)
+            local w=create("WorldModel",{},vp)
+            local c=create("Camera",{FieldOfView=35},vp)
+            vp.CurrentCamera=c
+            local message=create("TextLabel",{BackgroundTransparency=1,Size=UDim2.fromScale(1,1),
+                Text="Loading...",TextWrapped=true,TextColor3=palette().text,ZIndex=25},vp)
+            task.spawn(function()
+                local desc,model
+                local ok,err=pcall(function()
+                    desc=restoreDescription(snap) safeDescription(desc)
+                    model=Players:CreateHumanoidModelFromDescriptionAsync(desc,Enum.HumanoidRigType[snap.RigType])
+                    if epoch~=extraEpoch or state.stopped then return end
+                    local assembled,reason=assemblePreview(model) assert(assembled,reason)
+                    model.Parent=w
+                    local root=model:FindFirstChild("HumanoidRootPart")
+                    local sizeY=math.max(3,root.Size.Y+4*(tonumber(desc.HeightScale) or 1))
+                    local center=root.Position+Vector3.new(0,.35,0)
+                    local aspect=math.max(.25,vp.AbsoluteSize.X/math.max(1,vp.AbsoluteSize.Y))
+                    local distance=math.max(sizeY,sizeY/aspect)*1.8
+                    c.CFrame=CFrame.lookAt(center+Vector3.new(0,0,-distance),center)
+                    if mode and not settings.safeMode then
+                        local h=model:FindFirstChildOfClass("Humanoid")
+                        for _,part in ipairs(model:GetDescendants()) do
+                            if part:IsA("BasePart") and part.LocalTransparencyModifier<1 then part.Anchored=part==root
+                            elseif part:IsA("AnimationConstraint") then part.IsKinematic=true end
+                        end
+                        local animator=h:FindFirstChildOfClass("Animator") or create("Animator",{},h)
+                        local property=animationProperties[mode]
+                        local id=property and desc[property] or 0
+                        id=id>0 and id or defaults[snap.RigType][mode]
+                        assert(id,"Animation not available")
+                        local anim=create("Animation",{AnimationId="rbxassetid://"..id},model)
+                        local track=animator:LoadAnimation(anim) track.Looped=true track:Play(.15)
+                        task.delay(4,function()
+                            if epoch==extraEpoch and track.Length==0 then message.Text="Animation unavailable" message.Visible=true end
+                        end)
+                    end
+                    message.Visible=false
+                end)
+                if desc then desc:Destroy() end
+                if model and (not ok or epoch~=extraEpoch or state.stopped) then model:Destroy() end
+                if not ok and epoch==extraEpoch and vp.Parent then message.Text=tostring(err) log("WARN","EDITOR_PREVIEW",err) end
+            end)
+        end
+        local function previewModal(titleText,left,right,mode)
+            openModal(titleText,false) list.Visible=false
+            extraFrame=create("Frame",{BackgroundTransparency=1,Position=UDim2.fromOffset(12,48),Size=UDim2.new(1,-24,1,-58),ZIndex=23},modal)
+            local epoch=extraEpoch
+            extraView(extraFrame,UDim2.new(),UDim2.new(right and .5 or 1,-4,1,-24),left,mode,epoch)
+            create("TextLabel",{Position=UDim2.new(0,0,1,-24),Size=UDim2.new(right and .5 or 1,0,0,24),BackgroundTransparency=1,
+                Text=right and "Before | @"..left.Username or mode or left.Username,TextColor3=palette().text,ZIndex=24},extraFrame)
+            if right then
+                extraView(extraFrame,UDim2.new(.5,4,0,0),UDim2.new(.5,-4,1,-24),right,nil,epoch)
+                create("TextLabel",{Position=UDim2.new(.5,0,1,-24),Size=UDim2.new(.5,0,0,24),BackgroundTransparency=1,
+                    Text="After | @"..right.Username,TextColor3=palette().text,ZIndex=24},extraFrame)
+            end
+        end
+        local function animationPreview()
+            if settings.safeMode then setStatus("Disable Safe Mode to preview animations.",true) return end
+            openModal("Preview animations",false)
+            for _,mode in ipairs({"idle","walk","run","jump","fall","climb","swim","sit"}) do
+                rowButton(mode,guard(function() previewModal("Animation preview | "..mode,draft(),nil,mode) end))
+            end
+        end
+        function state.showPerformance()
+            openModal("Performance monitor",false) list.Visible=false
+            extraFrame=create("TextLabel",{Position=UDim2.fromOffset(12,48),Size=UDim2.new(1,-24,1,-58),
+                BackgroundTransparency=1,Text="Measuring...",TextColor3=palette().text,TextSize=16,TextWrapped=true,ZIndex=24},modal)
+            local count,elapsed=0,0
+            extraConnection=RunService.PreRender:Connect(function(dt)
+                count=count+1 elapsed=elapsed+dt
+                if elapsed>=1 then
+                    local mem="Unavailable"
+                    local ok,value=pcall(function() return stats:GetTotalMemoryUsageMb() end)
+                    if ok then mem=string.format("%.1f MB (client)",value) end
+                    local tracks=0 for _ in pairs(state.tracks) do tracks=tracks+1 end
+                    extraFrame.Text=string.format("FPS: %.1f\nMemory: %s\nLuau heap: %.1f MB\nTracked connections: %d\nAnimation tracks: %d\nLog entries: %d",
+                        count/elapsed,mem,(gcinfo and gcinfo() or 0)/1024,#state.connections+#state.avatarConnections+(previewConnection and 1 or 0)+(state.unbindVisualRender and 1 or 0)+1,tracks,#logBuffer)
+                    count,elapsed=0,0
+                end
+            end)
+        end
+        function state.renderEditor()
+            clearRows(editor)
+            local ok,snap=pcall(draft)
+            row(editor,ok and ("Draft | @"..snap.Username.." | "..snap.RigType) or "No avatar loaded",function() end)
+            row(editor,"Edit original avatar",guard(function() setDraft(original(),true) state.renderEditor() end))
+            row(editor,"Edit searched avatar",guard(function() local a=inspectedSnapshot() assert(a,"Search an avatar first") setDraft(a,true) state.renderEditor() end))
+            row(editor,"Preview draft",guard(function() setDraft(draft(),false) previewDraft() end))
+            row(editor,"Apply draft locally",guard(function() local a=draft() setDraft(a,false) task.spawn(loadAvatar,copySnapshot(a)) end))
+            row(editor,"Clothing editor",guard(function() propertiesEditor(false) end))
+            row(editor,"Add accessory",addAccessory)
+            row(editor,"Manage / remove assets",guard(function() setDraft(draft(),false) state.showAssets() end))
+            row(editor,"Body proportions (R15)",guard(function() propertiesEditor(true) end))
+            row(editor,"Undo ("..#undo..")",guard(function()
+                if #undo==0 then return end push(redo,draft()) setDraft(table.remove(undo),false) state.renderEditor()
+            end))
+            row(editor,"Redo ("..#redo..")",guard(function()
+                if #redo==0 then return end push(undo,draft()) setDraft(table.remove(redo),false) state.renderEditor()
+            end))
+            row(editor,"Outfit presets",presetsUI)
+            row(editor,"Import JSON",importJSON)
+            row(editor,"Export JSON",guard(function() clipText("Outfit JSON",HttpService:JSONEncode(draft())) end))
+            row(editor,"Animation preview",animationPreview)
+            row(editor,"Side by side comparison",guard(function() previewModal("Avatar comparison",original(),draft()) end))
+            row(editor,"Performance monitor",state.showPerformance)
+            recolor()
+        end
+    end
+
     state.switchTab=function(name)
         active=name
         for k,v in pairs(page) do v.Visible=k==name paint(tabButton[k],k==name and "accent" or "control") end
-        if name=="Library" then renderLibrary()
+        if name=="Editor" and state.renderEditor then state.renderEditor()
+        elseif name=="Library" then renderLibrary()
         elseif name=="Settings" then renderSettings()
         elseif name=="Logs" then renderLogs() end
         recolor()
@@ -1994,6 +2431,7 @@ do
     for name,b in pairs(tabButton) do connect(b.Activated,function() state.switchTab(name) end) end
     state.localize=function()
         tabButton.Avatar.Text="Avatar"
+        tabButton.Editor.Text=tr("Editor","Editeur")
         tabButton.Library.Text=tr("Library","Biblio")
         tabButton.Settings.Text=tr("Settings","Reglages")
         tabButton.Logs.Text=tr("Logs","Console")
@@ -2037,8 +2475,11 @@ do
     log("INFO","STUDIO","Tabs, embedded preview, settings and log console ready")
 end
 
-connect(applyButton.Activated, function() task.spawn(loadAvatar, input.Text) end)
-connect(input.FocusLost, function(enterPressed) if enterPressed then state.compareOriginal=false requestPreview() end end)
+connect(applyButton.Activated, function()
+    local snapshot=inspectedSnapshot()
+    task.spawn(loadAvatar,snapshot and copySnapshot(snapshot) or input.Text)
+end)
+connect(input.FocusLost, function(enterPressed) if enterPressed then state.draftSnapshot=nil state.compareOriginal=false requestPreview() end end)
 connect(restoreButton.Activated, function()
     state.version = state.version + 1
     state.selectedSnapshot = nil
@@ -2112,7 +2553,7 @@ if INITIAL_SNAPSHOT then
     end)
 end
 end
-]]
+]=]
 local compile = assert(loadstring, "This script requires loadstring.")
 local run = assert(compile(SOURCE))()
 run(nil, SOURCE)
