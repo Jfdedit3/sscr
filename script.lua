@@ -19,6 +19,7 @@ local state = {
 env[key] = state
 
 function state:ClearAvatar()
+    if self.unbindVisualRender then self.unbindVisualRender() self.unbindVisualRender = nil end
     for _, c in ipairs(self.avatarConnections) do c:Disconnect() end
     table.clear(self.avatarConnections)
     if self.sharedTrack then
@@ -31,6 +32,7 @@ function state:ClearAvatar()
     end
     table.clear(self.tracks)
     if self.model then self.model:Destroy() self.model = nil end
+    if self.visualFolder then self.visualFolder:Destroy() self.visualFolder = nil end
     for object, transparency in pairs(self.hidden) do
         if object.Parent then
             pcall(function() object.LocalTransparencyModifier = transparency end)
@@ -504,44 +506,108 @@ local function loadAvatar(target)
                 object.Enabled = true
             end
         end
-        -- Keep the local model aligned to the actual character, not a second floor raycast.
-        -- An incorrect ground hit can put the visual model below the map.
-        local function standingHeight(h, r, rig)
-            local height = h.HipHeight + r.Size.Y / 2
+        -- Measure the actual lowest body point, ignoring oversized accessories.
+        local function bodyHeightFromRoot(rig, rootPart, h)
+            local bottom = math.huge
+            for _, p in ipairs(rig:GetChildren()) do
+                if p:IsA("BasePart") and p ~= rootPart
+                    and (p.Name:find("Leg") or p.Name:find("Foot")) then
+                    local cf, half = p.CFrame, p.Size * 0.5
+                    local extent = math.abs(cf.RightVector.Y) * half.X
+                        + math.abs(cf.UpVector.Y) * half.Y + math.abs(cf.LookVector.Y) * half.Z
+                    bottom = math.min(bottom, p.Position.Y - extent)
+                end
+            end
+            local fallback = h.HipHeight + rootPart.Size.Y * 0.5
             if h.RigType == Enum.HumanoidRigType.R6 then
                 local leg = rig:FindFirstChild("Left Leg")
-                height = height + (leg and leg.Size.Y or 2)
+                fallback = fallback + (leg and leg.Size.Y or 2)
             end
-            return math.max(0, height)
+            local measured = rootPart.Position.Y - bottom
+            if measured > 0.1 and measured < 30 then return measured end
+            return math.clamp(fallback, 0.5, 30)
         end
-        local visualHeight = standingHeight(visualHumanoid, visualRoot, model)
-        local originalHeight = standingHeight(humanoid, root, character)
+        local visualHeight = bodyHeightFromRoot(model, visualRoot, visualHumanoid)
+        local originalHeight = bodyHeightFromRoot(character, root, humanoid)
         local baseOffset = math.clamp(visualHeight - originalHeight, -4, 4)
         local pivotOffset = visualRoot.CFrame:ToObjectSpace(model:GetPivot())
         local function desiredRootFrame()
             local look = root.CFrame.LookVector
             local direction = Vector3.new(look.X, 0, look.Z)
             if direction.Magnitude < 0.001 then direction = Vector3.new(0, 0, -1) end
-            local offset = humanoid.Sit and 0 or baseOffset
-            local position = root.Position + Vector3.new(0, offset, 0)
+            local position = root.Position + Vector3.new(0, humanoid.Sit and 0 or baseOffset, 0)
             return CFrame.lookAt(position, position + direction.Unit)
+        end
+        -- A camera-local folder keeps the decorative rig out of ordinary workspace
+        -- character scans. It remains a descendant of Workspace for animations.
+        local visualFolder = Instance.new("Folder")
+        visualFolder.Name = "LocalAvatarVisuals"
+        visualFolder.Parent = workspace.CurrentCamera or workspace
+        state.visualFolder = visualFolder
+        model:PivotTo(desiredRootFrame() * pivotOffset)
+        model.Parent = visualFolder
+        state.model = model
+        -- Reapply once after the rig has entered Workspace, since the engine can
+        -- initialize humanoid parts and constraints when parenting the model.
+        for _, object in ipairs(model:GetDescendants()) do
+            if object:IsA("BasePart") then preparePart(object) end
         end
         local function followCharacter()
             if not root.Parent or not model.Parent or player.Character ~= character then return end
+            local camera = workspace.CurrentCamera
+            if camera and visualFolder.Parent ~= camera then visualFolder.Parent = camera end
+            if not visualRoot.Anchored then visualRoot.Anchored = true end
             visualRoot.CFrame = desiredRootFrame()
         end
-        model:PivotTo(desiredRootFrame() * pivotOffset)
-        model.Parent = workspace
-        state.model = model
-        -- Never target the local visual rig with the player's camera.
+        local cameraRay = RaycastParams.new()
+        cameraRay.FilterType = Enum.RaycastFilterType.Exclude
+        cameraRay.FilterDescendantsInstances = {character, visualFolder}
+        cameraRay.IgnoreWater = true
+        cameraRay.RespectCanCollide = true
+        local lastCameraWarning = -math.huge
         local function checkCamera()
             local camera = workspace.CurrentCamera
-            local subject = camera and camera.CameraSubject
-            if subject and subject:IsDescendantOf(model) and humanoid.Parent then
+            if not camera or not humanoid.Parent then return end
+            local subject = camera.CameraSubject
+            if subject and subject:IsDescendantOf(model) then
                 camera.CameraSubject = humanoid
+                subject = humanoid
+            end
+            -- Do not interfere with cutscenes, spectating or scripted cameras.
+            if camera.CameraType == Enum.CameraType.Scriptable then return end
+            if subject ~= humanoid and subject ~= root and subject ~= character:FindFirstChild("Head") then return end
+            local head = character:FindFirstChild("Head")
+            local focus = head and head.Position or root.Position
+            local position = camera.CFrame.Position
+            local floor = workspace:Raycast(root.Position, Vector3.new(0, -math.clamp(originalHeight + 1.5, 2, 32), 0), cameraRay)
+            if floor and humanoid.FloorMaterial ~= Enum.Material.Air
+                and position.Y < floor.Position.Y + 0.05 then
+                local direction = position - focus
+                if direction.Magnitude > 0.05 then
+                    local hit = workspace:Raycast(focus, direction, cameraRay)
+                    local safePosition
+                    if hit then
+                        safePosition = focus + direction.Unit * math.max(0.1, hit.Distance - 0.3)
+                    else
+                        safePosition = Vector3.new(position.X, floor.Position.Y + 0.35, position.Z)
+                    end
+                    if safePosition.Y < floor.Position.Y + 0.1 then
+                        safePosition = Vector3.new(safePosition.X, floor.Position.Y + 0.35, safePosition.Z)
+                    end
+                    if (safePosition - focus).Magnitude > 0.05 then
+                        camera.CFrame = CFrame.lookAt(safePosition, focus)
+                        camera.Focus = CFrame.new(focus)
+                    end
+                end
+                if os.clock() - lastCameraWarning > 2 then
+                    lastCameraWarning = os.clock()
+                    warn(string.format("[Avatar Changer] Camera recovery | real Y=%.2f | visual Y=%.2f | camera Y=%.2f | floor Y=%.2f",
+                        root.Position.Y, visualRoot.Position.Y, position.Y, floor.Position.Y))
+                end
             end
         end
-        checkCamera()
+        print(string.format("[Avatar Changer] Camera isolation v3 | real=%s | visual=%s | height %.2f / %.2f | offset %.2f",
+            tostring(humanoid.RigType), tostring(visualHumanoid.RigType), originalHeight, visualHeight, baseOffset))
         connect(model.DescendantAdded, function(object)
             if object:IsA("BasePart") then
                 preparePart(object)
@@ -576,7 +642,7 @@ local function loadAvatar(target)
         getTrack("idle")
         -- Do not load or play animations on the real character.
         -- All custom animation tracks are confined to the visual rig.
-        local sharedStatus = "Local animations only"
+        local sharedStatus = "Local only | camera fix v3"
         local currentAnimation
         local function play(name, speed)
             local track = getTrack(name)
@@ -605,17 +671,25 @@ local function loadAvatar(target)
         for _, object in ipairs(character:GetDescendants()) do hide(object) end
         connect(character.DescendantAdded, hide, true)
         connect(RunService.PreSimulation, followCharacter, true)
-        play("idle")
-        local lastFirstPerson, elapsed, lastRevision = nil, 0, -1
-        connect(RunService.PreRender, function(dt)
-            if not root.Parent or not model.Parent or player.Character ~= character then return end
+        -- Run the camera guard strictly after Roblox's native camera update.
+        local renderName = "LocalAvatarVisualCamera_" .. HttpService:GenerateGUID(false)
+        RunService:BindToRenderStep(renderName, Enum.RenderPriority.Camera.Value + 1, function()
+            if state.stopped or not root.Parent or not model.Parent or player.Character ~= character then return end
             checkCamera()
-            local movementState = humanoid:GetState()
             for object in pairs(state.hidden) do
                 if object.Parent and object.LocalTransparencyModifier ~= 1 then
                     object.LocalTransparencyModifier = 1
                 end
             end
+        end)
+        state.unbindVisualRender = function() RunService:UnbindFromRenderStep(renderName) end
+        play("idle")
+        local lastFirstPerson, elapsed, lastRevision = nil, 0, -1
+        local lastDiagnostic = 0
+        local lastRootY = root.Position.Y
+        connect(RunService.PreRender, function(dt)
+            if not root.Parent or not model.Parent or player.Character ~= character then return end
+            local movementState = humanoid:GetState()
             local camera, head = workspace.CurrentCamera, character:FindFirstChild("Head")
             local firstPerson = not not (camera and head and (camera.CFrame.Position - head.Position).Magnitude < 1)
             if firstPerson ~= lastFirstPerson then
@@ -627,6 +701,16 @@ local function loadAvatar(target)
             elapsed = elapsed + dt
             if elapsed < 1 / 20 and lastRevision == state.animationRevision then return end
             elapsed = 0
+            if os.clock() - lastDiagnostic > 1 then
+                lastDiagnostic = os.clock()
+                local expectedY = desiredRootFrame().Position.Y
+                if math.abs(visualRoot.Position.Y - expectedY) > 1 or math.abs(root.Position.Y - lastRootY) > 4 then
+                    warn(string.format("[Avatar Changer] Motion diagnostic | real Y=%.2f | previous Y=%.2f | visual Y=%.2f | expected Y=%.2f | camera Y=%.2f | state=%s",
+                        root.Position.Y, lastRootY, visualRoot.Position.Y, expectedY,
+                        camera and camera.CFrame.Position.Y or 0, tostring(movementState)))
+                end
+                lastRootY = root.Position.Y
+            end
             if lastRevision ~= state.animationRevision then
                 lastRevision = state.animationRevision
                 local previous = currentAnimation and state.tracks[currentAnimation]
