@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.6"
+local VERSION = "0.0.0.0.7"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -569,12 +569,13 @@ local function loadAvatar(target)
         local visualHeight = bodyHeightFromRoot(model, visualRoot, visualHumanoid)
         local originalHeight = bodyHeightFromRoot(character, root, humanoid)
         local baseOffset = math.clamp(visualHeight - originalHeight, -4, 4)
+        local groundCorrection = 0
         local pivotOffset = visualRoot.CFrame:ToObjectSpace(model:GetPivot())
         local function desiredRootFrame()
             local look = root.CFrame.LookVector
             local direction = Vector3.new(look.X, 0, look.Z)
             if direction.Magnitude < 0.001 then direction = Vector3.new(0, 0, -1) end
-            local position = root.Position + Vector3.new(0, humanoid.Sit and 0 or baseOffset, 0)
+            local position = root.Position + Vector3.new(0, humanoid.Sit and 0 or baseOffset + groundCorrection, 0)
             return CFrame.lookAt(position, position + direction.Unit)
         end
         -- A camera-local folder keeps the decorative rig out of ordinary workspace
@@ -586,7 +587,7 @@ local function loadAvatar(target)
         model:PivotTo(desiredRootFrame() * pivotOffset)
         model.Parent = visualFolder
         state.model = model
-        log("INFO", "SYNC", "Full-rig pivot; PostSimulation + post-camera render")
+        log("INFO", "SYNC", "Full-rig pivot; PostSimulation + post-camera render; visual foot alignment")
         log("INFO", "MODEL", "Parented", objectName(model), "root=" .. vec(visualRoot.Position),
             "expected=" .. vec(desiredRootFrame().Position), "real=" .. vec(root.Position))
         -- Reapply once after the rig has entered Workspace, since the engine can
@@ -616,6 +617,96 @@ local function loadAvatar(target)
         cameraRay.FilterDescendantsInstances = {character, visualFolder}
         cameraRay.IgnoreWater = true
         cameraRay.RespectCanCollide = true
+        -- Correct only the decorative rig. Never change the actual root, HipHeight,
+        -- collision properties or camera when aligning the visual feet to the floor.
+        local footParts = {}
+        local footNames = visualHumanoid.RigType == Enum.HumanoidRigType.R6
+            and {"Left Leg", "Right Leg"} or {"LeftFoot", "RightFoot"}
+        for _, name in ipairs(footNames) do
+            local foot = model:FindFirstChild(name)
+            if foot and foot:IsA("BasePart") then table.insert(footParts, foot) end
+        end
+        local function footBottom()
+            local bottom = math.huge
+            for _, foot in ipairs(footParts) do
+                if foot.Parent then
+                    local cf, half = foot.CFrame, foot.Size * 0.5
+                    local extent = math.abs(cf.RightVector.Y)*half.X
+                        + math.abs(cf.UpVector.Y)*half.Y + math.abs(cf.LookVector.Y)*half.Z
+                    bottom = math.min(bottom, foot.Position.Y - extent)
+                end
+            end
+            if bottom == math.huge then return nil end
+            return bottom
+        end
+        local nominalHeight = humanoid.HipHeight + root.Size.Y * 0.5
+        if humanoid.RigType == Enum.HumanoidRigType.R6 then
+            local leg = character:FindFirstChild("Left Leg")
+            nominalHeight = nominalHeight + (leg and leg.Size.Y or 2)
+        end
+        nominalHeight = math.clamp(nominalHeight, 0.5, 30)
+        local groundElapsed, lastGroundLog = 0, -math.huge
+        local groundTarget, floorY, measuredGap = 0, nil, nil
+        local lastGroundMode
+        local function updateGround(dt)
+            if not root.Parent or not model.Parent or player.Character ~= character then return end
+            dt = math.clamp(dt or 1/60, 0, 0.1)
+            local movement = humanoid:GetState()
+            local grounded = humanoid.Health > 0 and not humanoid.Sit and not humanoid.PlatformStand
+                and humanoid.FloorMaterial ~= Enum.Material.Air
+                and (movement == Enum.HumanoidStateType.Running
+                    or movement == Enum.HumanoidStateType.RunningNoPhysics
+                    or movement == Enum.HumanoidStateType.Landed)
+                and root.AssemblyLinearVelocity.Y < 3
+            local mode = "air_or_seated"
+            if state.settings and state.settings.groundSnap == false then
+                grounded = false
+                mode = "disabled"
+            end
+            if not grounded then
+                groundCorrection, groundTarget, floorY, measuredGap = 0, 0, nil, nil
+                groundElapsed = 1
+            else
+                groundElapsed = groundElapsed + dt
+                if groundElapsed >= 1/30 or floorY == nil then
+                    groundElapsed = 0
+                    local hit = workspace:Raycast(root.Position + Vector3.new(0, 0.15, 0),
+                        Vector3.new(0, -(nominalHeight + 0.9), 0), cameraRay)
+                    local actualDepth = hit and (root.Position.Y - hit.Position.Y)
+                    if hit and hit.Normal.Y > 0.35 and math.abs(actualDepth - nominalHeight) <= 0.8 then
+                        floorY = hit.Position.Y
+                    else
+                        floorY = nil
+                    end
+                end
+                local bottom = footBottom()
+                local depth = bottom and (visualRoot.Position.Y - bottom)
+                if floorY and depth and depth > 0.1 and depth < 30 and math.abs(depth - visualHeight) < 3 then
+                    local uncorrectedBottom = root.Position.Y + baseOffset - depth
+                    measuredGap = uncorrectedBottom - floorY
+                    groundTarget = math.clamp(0.015 - measuredGap, -2, 2)
+                    if math.abs(groundTarget) < 0.025 then groundTarget = 0 end
+                    mode = "grounded"
+                else
+                    groundTarget, measuredGap = 0, nil
+                    mode = floorY and "invalid_feet" or "no_valid_floor"
+                end
+                -- Frame-rate independent smoothing avoids snapping on uneven ground.
+                groundCorrection = groundCorrection + (groundTarget-groundCorrection)*(1-math.exp(-22*dt))
+                if math.abs(groundCorrection-groundTarget) < 0.005 then groundCorrection = groundTarget end
+            end
+            local now = os.clock()
+            if mode ~= lastGroundMode or now-lastGroundLog >= 1 then
+                lastGroundMode, lastGroundLog = mode, now
+                if not state.settings or state.settings.debug or mode == "invalid_feet" then
+                    log("INFO","GROUND","mode="..mode,"feet="..#footParts,
+                        "floorY="..tostring(floorY),"rawGap="..(measuredGap and string.format("%.3f",measuredGap) or "nil"),
+                        "correction="..string.format("%.3f",groundCorrection),
+                        "target="..string.format("%.3f",groundTarget),
+                        "estimatedGap="..(measuredGap and string.format("%.3f",measuredGap+groundCorrection) or "nil"))
+                end
+            end
+        end
         local lastCameraWarning = -math.huge
         local function checkCamera()
             local camera = workspace.CurrentCamera
@@ -735,7 +826,10 @@ local function loadAvatar(target)
             log("WARN", "HUMANOID", "Real character died", "real=" .. vec(root.Position))
         end, true)
         -- Sample the actual character after physics, not before it.
-        connect(RunService.PostSimulation, followCharacter, true)
+        connect(RunService.PostSimulation, function(dt)
+            updateGround(dt)
+            followCharacter()
+        end, true)
         -- Align again immediately before display, after the native camera update.
         local renderName = "LocalAvatarVisualCamera_" .. HttpService:GenerateGUID(false)
         RunService:BindToRenderStep(renderName, Enum.RenderPriority.Camera.Value + 1, function()
@@ -1381,7 +1475,7 @@ end)
 do
     local configPath = "sscr_studio_settings.json"
     local defaultsUI = {lang="en", theme="dark", accent="violet", compact=false,
-        rotate=true, remember=true, respawn=true, debug=true, shortcut="RightShift",
+        rotate=true, remember=true, respawn=true, debug=true, groundSnap=true, shortcut="RightShift",
         width=460, height=610, x=40, y=80}
     local settings = table.clone(defaultsUI)
     local storedUI = env.SSCRStudioSettings
@@ -1763,6 +1857,7 @@ do
         toggle("remember","Remember window","Memoriser fenetre")
         toggle("respawn","Restore after respawn","Restaurer apres respawn")
         toggle("debug","Verbose motion logs","Logs mouvement")
+        toggle("groundSnap","Ground alignment","Alignement au sol")
         row(settingsList,tr("Shortcut","Raccourci")..": "..settings.shortcut,function()
             local keys={"RightShift","RightControl","F8","F10"}
             settings.shortcut=keys[(table.find(keys,settings.shortcut) or 1)%#keys+1]
