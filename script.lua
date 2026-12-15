@@ -13,7 +13,8 @@ if env[key] then env[key]:Stop() end
 
 local state = {
     connections = {}, avatarConnections = {}, hidden = {}, tracks = {},
-    version = 0, stopped = false, exportCount = 0
+    version = 0, stopped = false, exportCount = 0,
+    animationMode = "auto", animationRevision = 0
 }
 env[key] = state
 
@@ -74,7 +75,7 @@ local gui = create("ScreenGui", {
 state.gui = gui
 
 local window = create("Frame", {
-    Size = UDim2.fromOffset(300, 293), Position = UDim2.new(0.5, -150, 0.12, 0),
+    Size = UDim2.fromOffset(300, 383), Position = UDim2.new(0.5, -150, 0.12, 0),
     BackgroundColor3 = Color3.fromRGB(24, 25, 32), BorderSizePixel = 0, Active = true
 }, gui)
 corner(window)
@@ -87,14 +88,14 @@ local title = create("TextLabel", {
 }, window)
 local close = create("TextButton", {
     Size = UDim2.fromOffset(32, 32), Position = UDim2.new(1, -38, 0, 5),
-    BackgroundTransparency = 1, Text = "Ã—", Font = Enum.Font.GothamBold,
+    BackgroundTransparency = 1, Text = "X", Font = Enum.Font.GothamBold,
     TextSize = 25, TextColor3 = Color3.fromRGB(185, 188, 205)
 }, window)
 local input = create("TextBox", {
     Size = UDim2.new(1, -28, 0, 42), Position = UDim2.fromOffset(14, 49),
     BackgroundColor3 = Color3.fromRGB(35, 37, 48), BorderSizePixel = 0,
-    Text = INITIAL_SNAPSHOT and INITIAL_SNAPSHOT.Username or "2Sh0rt4y0u",
-    PlaceholderText = "Roblox username", ClearTextOnFocus = false,
+    Text = INITIAL_SNAPSHOT and INITIAL_SNAPSHOT.Username or "",
+    PlaceholderText = "Roblox username / UserId", ClearTextOnFocus = false,
     Font = Enum.Font.Gotham, TextSize = 15, TextColor3 = Color3.new(1, 1, 1)
 }, window)
 corner(input)
@@ -114,9 +115,14 @@ local applyButton = button("Apply", 14, 101)
 local restoreButton = button("Restore", 155, 101)
 local saveButton = button("Save script", 14, 146)
 local copyButton = button("Copy script", 155, 146)
-local idsButton = button("View all IDs", 14, 191, 272)
+local idsButton = button("View all IDs", 14, 191)
+local previewButton = button("3D Preview", 155, 191)
+local animationButton = button("Animations", 14, 236)
+local historyButton = button("History", 155, 236)
+local favoriteButton = button("Favorite +", 14, 281)
+local favoritesButton = button("Favorites", 155, 281)
 local status = create("TextLabel", {
-    Size = UDim2.new(1, -28, 0, 52), Position = UDim2.fromOffset(14, 234),
+    Size = UDim2.new(1, -28, 0, 52), Position = UDim2.fromOffset(14, 324),
     BackgroundTransparency = 1, Text = "Apply an avatar to capture its IDs.",
     TextWrapped = true, Font = Enum.Font.Gotham, TextSize = 12,
     TextColor3 = Color3.fromRGB(180, 185, 200)
@@ -324,7 +330,9 @@ local function loadAvatar(target)
             description = restoreDescription(snapshot)
             rigType = Enum.HumanoidRigType[snapshot.RigType]
         else
-            local userId = Players:GetUserIdFromNameAsync(target)
+            local userId = target:match("^%d+$") and tonumber(target) or Players:GetUserIdFromNameAsync(target)
+            assert(userId and userId > 0, "Invalid UserId.")
+            target = Players:GetNameFromUserIdAsync(userId)
             description = Players:GetHumanoidDescriptionFromUserIdAsync(userId)
             rigType = Enum.HumanoidRigType.R15
             local infoOk, info = pcall(function() return Players:GetCharacterAppearanceInfoAsync(userId) end)
@@ -390,7 +398,9 @@ local function loadAvatar(target)
         end
         local function connectedParts()
             local graph = {}
-            for _, part in ipairs(parts) do graph[part] = {} end
+            for _, part in ipairs(parts) do
+                if part.Parent then graph[part] = {} end
+            end
             for _, joint in ipairs(model:GetDescendants()) do
                 local a, b = jointParts(joint)
                 if graph[a] and graph[b] then
@@ -433,8 +443,16 @@ local function loadAvatar(target)
                 end
             end
         end
+        local skippedAccessories = {}
+        local function skipAccessory(accessory, reason)
+            table.insert(skippedAccessories, accessory.Name)
+            warn("[Avatar Changer] Skipping " .. accessory.Name .. ": " .. tostring(reason))
+            for _, item in ipairs(accessory:GetDescendants()) do headParts[item] = nil end
+            accessory:Destroy()
+        end
         for _, accessory in ipairs(model:GetChildren()) do
             if accessory:IsA("Accessory") then
+                local repairOk, repairErr = pcall(function()
                 local handle = accessory:FindFirstChild("Handle")
                 local targetBody
                 if handle and handle:IsA("BasePart") then
@@ -465,15 +483,16 @@ local function loadAvatar(target)
                         end
                     end
                 end
+                end)
+                if not repairOk then skipAccessory(accessory, repairErr) end
             end
         end
         connected = connectedParts()
         for _, accessory in ipairs(model:GetChildren()) do
             if accessory:IsA("Accessory") then
                 local handle = accessory:FindFirstChild("Handle")
-                if handle and not connected[handle] then
-                    error("Unresolved accessory attachment: " .. accessory.Name
-                        .. ". Original character kept visible.")
+                if not handle or not handle:IsA("BasePart") or not connected[handle] then
+                    skipAccessory(accessory, "Unresolved attachment")
                 end
             end
         end
@@ -537,16 +556,25 @@ local function loadAvatar(target)
         end, true)
         local animator = visualHumanoid:FindFirstChildOfClass("Animator")
         if not animator then animator = Instance.new("Animator") animator.Parent = visualHumanoid end
-        for name, id in pairs(animationIds) do
+        local failedAnimations = {}
+        local function getTrack(name)
+            if state.tracks[name] then return state.tracks[name] end
+            if failedAnimations[name] or not animationIds[name] then return nil end
             local animation = Instance.new("Animation")
-            animation.Name, animation.AnimationId, animation.Parent = name, id, model
+            animation.Name, animation.AnimationId, animation.Parent = name, animationIds[name], model
             local trackOk, track = pcall(function() return animator:LoadAnimation(animation) end)
             if trackOk then
                 track.Looped = name ~= "jump"
                 track.Priority = name == "idle" and Enum.AnimationPriority.Idle or Enum.AnimationPriority.Movement
                 state.tracks[name] = track
-            else warn("Unable to load animation " .. name .. ": " .. tostring(track)) end
+                return track
+            end
+            failedAnimations[name] = true
+            animation:Destroy()
+            warn("Unable to load animation " .. name .. ": " .. tostring(track))
+            return nil
         end
+        getTrack("idle")
         local sharedStatus = "Shared idle unavailable"
         local originalAnimator = humanoid:FindFirstChildOfClass("Animator")
         if humanoid.RigType ~= visualHumanoid.RigType then sharedStatus = "Shared idle: R6/R15 mismatch"
@@ -565,8 +593,8 @@ local function loadAvatar(target)
             if state.sharedTrack and state.sharedTrack.IsPlaying then state.sharedTrack:Stop(0.15) end
         end
         local function play(name, speed)
-            if not state.tracks[name] then name = "idle" end
-            local track = state.tracks[name]
+            local track = getTrack(name)
+            if not track then name = "idle" track = getTrack(name) end
             if not track then return end
             if currentAnimation ~= name then
                 local previous = currentAnimation and state.tracks[currentAnimation]
@@ -574,33 +602,51 @@ local function loadAvatar(target)
                 currentAnimation = name
                 track:Play(0.15)
             elseif track.Looped and not track.IsPlaying then track:Play(0.15) end
-            track:AdjustSpeed(speed or 1)
+            local desiredSpeed = speed or 1
+            if math.abs(track.Speed - desiredSpeed) > 0.02 then track:AdjustSpeed(desiredSpeed) end
         end
         local function hide(object)
             if object:IsA("BasePart") or object:IsA("Decal") then
-                if state.hidden[object] == nil then state.hidden[object] = object.LocalTransparencyModifier end
+                if state.hidden[object] ~= nil then return end
+                local ok, original = pcall(function() return object.LocalTransparencyModifier end)
+                if not ok then return end
+                state.hidden[object] = original
                 object.LocalTransparencyModifier = 1
+                connect(object:GetPropertyChangedSignal("LocalTransparencyModifier"), function()
+                    if object.Parent and state.hidden[object] ~= nil and object.LocalTransparencyModifier ~= 1 then
+                        object.LocalTransparencyModifier = 1
+                    end
+                end, true)
             end
         end
         for _, object in ipairs(character:GetDescendants()) do hide(object) end
         connect(character.DescendantAdded, hide, true)
-        connect(RunService.PreSimulation, function()
-            for _, part in ipairs(parts) do
-                if part.Parent then preparePart(part) end
-            end
-            followCharacter()
-        end, true)
+        connect(RunService.PreSimulation, followCharacter, true)
         play("idle")
-        connect(RunService.PreRender, function()
+        local lastFirstPerson, elapsed, lastRevision = nil, 0, -1
+        connect(RunService.PreRender, function(dt)
             if not root.Parent or not model.Parent or player.Character ~= character then pauseShared() return end
             local movementState = humanoid:GetState()
             local grounded = humanoid.FloorMaterial ~= Enum.Material.Air and not humanoid.Sit
                 and movementState ~= Enum.HumanoidStateType.Jumping and movementState ~= Enum.HumanoidStateType.Freefall
                 and movementState ~= Enum.HumanoidStateType.Climbing and movementState ~= Enum.HumanoidStateType.Swimming
-            for object in pairs(state.hidden) do if object.Parent then object.LocalTransparencyModifier = 1 end end
             local camera, head = workspace.CurrentCamera, character:FindFirstChild("Head")
-            local firstPerson = camera and head and (camera.CFrame.Position - head.Position).Magnitude < 1
-            for part in pairs(headParts) do part.LocalTransparencyModifier = firstPerson and 1 or 0 end
+            local firstPerson = not not (camera and head and (camera.CFrame.Position - head.Position).Magnitude < 1)
+            if firstPerson ~= lastFirstPerson then
+                lastFirstPerson = firstPerson
+                for part in pairs(headParts) do
+                    if part.Parent then part.LocalTransparencyModifier = firstPerson and 1 or 0 end
+                end
+            end
+            elapsed = elapsed + dt
+            if elapsed < 1 / 20 and lastRevision == state.animationRevision then return end
+            elapsed = 0
+            if lastRevision ~= state.animationRevision then
+                lastRevision = state.animationRevision
+                local previous = currentAnimation and state.tracks[currentAnimation]
+                if previous then previous:Stop(0.15) end
+                currentAnimation = nil
+            end
             if humanoid.Health <= 0 then
                 pauseShared()
                 for _, track in pairs(state.tracks) do if track.IsPlaying then track:Stop(0.15) end end
@@ -609,6 +655,11 @@ local function loadAvatar(target)
             local velocity = root.AssemblyLinearVelocity
             local speed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
             local moving = humanoid.MoveDirection.Magnitude > 0.05
+            if state.animationMode ~= "auto" then
+                play(state.animationMode, 1)
+                pauseShared()
+                return
+            end
             if humanoid.Sit then play("sit")
             elseif movementState == Enum.HumanoidStateType.Jumping then play("jump")
             elseif movementState == Enum.HumanoidStateType.Freefall then play("fall")
@@ -634,8 +685,10 @@ local function loadAvatar(target)
         snapshot.AnimationIds = animationIds
         state.selectedSnapshot = snapshot
         input.Text = snapshot.Username
-        setStatus("Applied @" .. snapshot.Username .. " â€¢ " .. tostring(#snapshot.Accessories)
-            .. " accessories captured\nNative rig â€¢ " .. sharedStatus)
+        state.skippedAccessories = skippedAccessories
+        if state.recordHistory then state.recordHistory(snapshot) end
+        setStatus("Applied @" .. snapshot.Username .. " | " .. tostring(#snapshot.Accessories)
+            .. " captured, " .. tostring(#skippedAccessories) .. " skipped\n" .. sharedStatus)
     end)
     if description then description:Destroy() end
     if not ok then
@@ -681,6 +734,8 @@ local function idReport(snapshot)
             .. " | AssetId: " .. tostring(entry.AssetId) .. " | Layered: " .. tostring(entry.IsLayered)
             .. " | Order: " .. tostring(entry.Order or 0))
     end
+    table.insert(lines, "\nSKIPPED IN LOCAL MODEL: " .. tostring(#(state.skippedAccessories or {})))
+    for _, name in ipairs(state.skippedAccessories or {}) do table.insert(lines, name) end
     table.insert(lines, "\nRESOLVED PLAYBACK ANIMATIONS")
     local names = {}
     for name in pairs(snapshot.AnimationIds or {}) do table.insert(names, name) end
@@ -700,12 +755,290 @@ local function idReport(snapshot)
     return table.concat(lines, "\n")
 end
 
+
+-- Local library: bounded history and favorites, with optional disk persistence.
+local libraryPath = "avatar_changer_library_v2.json"
+local library = {history = {}, favorites = {}}
+local function normalizeList(list, limit)
+    local result, seen = {}, {}
+    if type(list) ~= "table" then return result end
+    for _, entry in ipairs(list) do
+        if type(entry) == "table" and type(entry.Username) == "string"
+            and #entry.Username <= 32 and type(entry.UserId) == "number"
+            and entry.UserId > 0 and not seen[entry.UserId] then
+            seen[entry.UserId] = true
+            table.insert(result, {Username = entry.Username, UserId = entry.UserId})
+            if #result >= limit then break end
+        end
+    end
+    return result
+end
+local stored = env.AvatarChangerLibraryV2
+if type(readfile) == "function" then
+    local ok, decoded = pcall(function()
+        local raw = readfile(libraryPath)
+        assert(#raw < 200000, "Library too large")
+        return HttpService:JSONDecode(raw)
+    end)
+    if ok and type(decoded) == "table" then stored = decoded end
+end
+if type(stored) == "table" then
+    library.history = normalizeList(stored.history, 30)
+    library.favorites = normalizeList(stored.favorites, 60)
+end
+local function persistLibrary()
+    env.AvatarChangerLibraryV2 = library
+    if type(writefile) == "function" then
+        local ok, err = pcall(function()
+            writefile(libraryPath, HttpService:JSONEncode(library))
+        end)
+        if not ok then warn("[Avatar Changer] Library kept in memory: " .. tostring(err)) end
+    end
+end
+local function favoriteIndex(userId)
+    for i, entry in ipairs(library.favorites) do
+        if entry.UserId == userId then return i end
+    end
+end
+local function updateFavoriteButton()
+    local snapshot = state.selectedSnapshot
+    favoriteButton.Text = snapshot and favoriteIndex(snapshot.UserId) and "Favorite -" or "Favorite +"
+end
+state.recordHistory = function(snapshot)
+    for i = #library.history, 1, -1 do
+        if library.history[i].UserId == snapshot.UserId then table.remove(library.history, i) end
+    end
+    table.insert(library.history, 1, {Username = snapshot.Username, UserId = snapshot.UserId})
+    while #library.history > 30 do table.remove(library.history) end
+    persistLibrary()
+    updateFavoriteButton()
+end
+connect(favoriteButton.Activated, function()
+    local snapshot = state.selectedSnapshot
+    if not snapshot then setStatus("Apply an avatar first.", true) return end
+    local i = favoriteIndex(snapshot.UserId)
+    if i then table.remove(library.favorites, i)
+    else
+        table.insert(library.favorites, 1, {Username = snapshot.Username, UserId = snapshot.UserId})
+        while #library.favorites > 60 do table.remove(library.favorites) end
+    end
+    persistLibrary()
+    updateFavoriteButton()
+    setStatus(i and "Favorite removed." or "Favorite saved.")
+end)
+
+-- Shared modal for animation choices, avatar history, favorites, and 3D preview.
+local modal = create("Frame", {
+    Size = UDim2.new(0.88, 0, 0.76, 0), Position = UDim2.new(0.06, 0, 0.12, 0),
+    BackgroundColor3 = Color3.fromRGB(24, 25, 32), BorderSizePixel = 0,
+    Visible = false, ZIndex = 20
+}, gui)
+corner(modal)
+create("UISizeConstraint", {MaxSize = Vector2.new(650, 540)}, modal)
+local modalTitle = create("TextLabel", {
+    Size = UDim2.new(1, -100, 0, 40), Position = UDim2.fromOffset(12, 0),
+    BackgroundTransparency = 1, Text = "", TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold, TextSize = 15, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 21
+}, modal)
+local modalClose = button("Close", 0, 0, 80, modal)
+modalClose.Position = UDim2.new(1, -90, 0, 4)
+modalClose.ZIndex = 22
+local list = create("ScrollingFrame", {
+    Size = UDim2.new(1, -24, 1, -58), Position = UDim2.fromOffset(12, 48),
+    BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 5,
+    CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 21
+}, modal)
+create("UIListLayout", {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder}, list)
+local viewport = create("ViewportFrame", {
+    Size = UDim2.new(1, -24, 1, -98), Position = UDim2.fromOffset(12, 48),
+    BackgroundColor3 = Color3.fromRGB(15, 17, 23), BorderSizePixel = 0, Visible = false,
+    Active = true, ZIndex = 21, Ambient = Color3.fromRGB(170, 170, 180),
+    LightColor = Color3.fromRGB(255, 246, 235), LightDirection = Vector3.new(-1, -1, -1)
+}, modal)
+corner(viewport)
+local rotateButton = button("Auto rotate: ON", 0, 0, 145, modal)
+rotateButton.Position = UDim2.new(0, 12, 1, -42)
+rotateButton.Visible, rotateButton.ZIndex = false, 22
+local hint = create("TextLabel", {
+    Size = UDim2.new(1, -170, 0, 36), Position = UDim2.new(0, 160, 1, -42),
+    BackgroundTransparency = 1, Text = "Drag to rotate", TextWrapped = true,
+    TextColor3 = Color3.fromRGB(180, 185, 200), Font = Enum.Font.Gotham, TextSize = 12,
+    Visible = false, ZIndex = 22
+}, modal)
+local world = create("WorldModel", {}, viewport)
+local camera = create("Camera", {FieldOfView = 35}, viewport)
+viewport.CurrentCamera = camera
+local previewEpoch, yaw, autoRotate = 0, 0, true
+local focus, distance, previewDrag, lastX, previewConnection
+local function clearPreview()
+    previewEpoch = previewEpoch + 1
+    if previewConnection then previewConnection:Disconnect() previewConnection = nil end
+    world:ClearAllChildren()
+    focus, distance, previewDrag = nil, nil, nil
+end
+local function updateCamera()
+    if not focus then return end
+    camera.CFrame = CFrame.lookAt(focus + Vector3.new(math.sin(yaw) * distance, distance * 0.12,
+        math.cos(yaw) * distance), focus)
+end
+local function closeModal()
+    clearPreview()
+    modal.Visible = false
+end
+connect(modalClose.Activated, closeModal)
+connect(rotateButton.Activated, function()
+    autoRotate = not autoRotate
+    rotateButton.Text = autoRotate and "Auto rotate: ON" or "Auto rotate: OFF"
+end)
+connect(viewport.InputBegan, function(event)
+    if event.UserInputType == Enum.UserInputType.Touch or event.UserInputType == Enum.UserInputType.MouseButton1 then
+        previewDrag, lastX = event, event.Position.X
+    end
+end)
+connect(UserInputService.InputChanged, function(event)
+    if previewDrag and (event == previewDrag or (previewDrag.UserInputType == Enum.UserInputType.MouseButton1
+        and event.UserInputType == Enum.UserInputType.MouseMovement)) then
+        yaw = yaw + (event.Position.X - lastX) * 0.012
+        lastX = event.Position.X
+        updateCamera()
+    end
+end)
+connect(UserInputService.InputEnded, function(event)
+    if event == previewDrag then previewDrag = nil end
+end)
+local function openModal(titleText, is3D)
+    clearPreview()
+    for _, child in ipairs(list:GetChildren()) do
+        if child:IsA("GuiObject") then child:Destroy() end
+    end
+    modalTitle.Text = titleText
+    list.CanvasPosition = Vector2.zero
+    list.Visible = not is3D
+    viewport.Visible, rotateButton.Visible, hint.Visible = is3D, is3D, is3D
+    modal.Visible = true
+end
+local function rowButton(text, callback)
+    local row = button(text, 0, 0, 100, list)
+    row.Size = UDim2.new(1, -8, 0, 40)
+    row.ZIndex = 22
+    row.Activated:Connect(callback)
+    return row
+end
+local function showLibrary(favorites)
+    openModal(favorites and "Favorites" or "Avatar history", false)
+    local entries = favorites and library.favorites or library.history
+    if #entries == 0 then
+        rowButton("No avatars yet", function() end)
+    end
+    for _, entry in ipairs(entries) do
+        local selected = entry
+        rowButton("@" .. selected.Username .. " | " .. tostring(selected.UserId), function()
+            input.Text = tostring(selected.UserId)
+            closeModal()
+            task.spawn(loadAvatar, input.Text)
+        end)
+    end
+    if #entries > 0 then
+        rowButton(favorites and "Clear all favorites (confirm)" or "Clear history (confirm)", function()
+            openModal("Confirm clearing " .. (favorites and "favorites" or "history"), false)
+            rowButton("Confirm clear", function()
+                table.clear(entries)
+                persistLibrary()
+                updateFavoriteButton()
+                showLibrary(favorites)
+            end)
+            rowButton("Cancel", function() showLibrary(favorites) end)
+        end)
+    end
+end
+connect(historyButton.Activated, function() showLibrary(false) end)
+connect(favoritesButton.Activated, function() showLibrary(true) end)
+connect(animationButton.Activated, function()
+    openModal("Local animation selector", false)
+    local snapshot = state.selectedSnapshot
+    local available = snapshot and snapshot.AnimationIds
+    local choices = {"auto", "idle", "walk", "run", "jump", "fall", "climb", "swim", "swimidle", "sit"}
+    for _, name in ipairs(choices) do
+        if name == "auto" or not available or available[name] then
+            local selected = name
+            rowButton((state.animationMode == selected and "[Selected] " or "") .. selected, function()
+                state.animationMode = selected
+                state.animationRevision = state.animationRevision + 1
+                animationButton.Text = selected == "auto" and "Animations" or "Anim: " .. selected
+                closeModal()
+                setStatus("Local animation: " .. selected)
+            end)
+        end
+    end
+end)
+connect(previewButton.Activated, function()
+    local query = input.Text:match("^%s*(.-)%s*$"):gsub("^@", "")
+    if query == "" then setStatus("Enter a username or UserId.", true) return end
+    openModal("3D preview - loading...", true)
+    hint.Text = "Loading avatar..."
+    local epoch = previewEpoch
+    task.spawn(function()
+        local desc, model
+        local ok, err = pcall(function()
+            local snapshot = state.selectedSnapshot
+            local rig
+            local name
+            if snapshot and (query:lower() == snapshot.Username:lower() or query == tostring(snapshot.UserId)) then
+                desc, rig, name = restoreDescription(snapshot), Enum.HumanoidRigType[snapshot.RigType], snapshot.Username
+            else
+                local userId = query:match("^%d+$") and tonumber(query) or Players:GetUserIdFromNameAsync(query)
+                assert(userId and userId > 0, "Invalid UserId")
+                name = Players:GetNameFromUserIdAsync(userId)
+                desc = Players:GetHumanoidDescriptionFromUserIdAsync(userId)
+                rig = Enum.HumanoidRigType.R15
+                local infoOk, info = pcall(function() return Players:GetCharacterAppearanceInfoAsync(userId) end)
+                if infoOk and info.playerAvatarType == "R6" then rig = Enum.HumanoidRigType.R6 end
+            end
+            if state.stopped or epoch ~= previewEpoch then return end
+            model = Players:CreateHumanoidModelFromDescriptionAsync(desc, rig)
+            if state.stopped or epoch ~= previewEpoch then return end
+            for _, item in ipairs(model:GetDescendants()) do
+                if item:IsA("BaseScript") then item:Destroy()
+                elseif item:IsA("BasePart") then
+                    item.CanCollide, item.CanTouch, item.CanQuery = false, false, false
+                    item.Anchored = true
+                end
+            end
+            model:PivotTo(CFrame.new())
+            model.Parent = world
+            local cf, size = model:GetBoundingBox()
+            focus = cf.Position
+            local vp = viewport.AbsoluteSize
+            local aspect = math.max(0.4, vp.X / math.max(1, vp.Y))
+            local half = math.rad(camera.FieldOfView / 2)
+            distance = math.max(size.Y / 2 / math.tan(half), size.X / 2 / (math.tan(half) * aspect), size.Z / 2) * 1.35 + size.Z / 2
+            distance = math.max(3, distance)
+            yaw = 0
+            updateCamera()
+            modalTitle.Text = "3D preview @" .. name
+            hint.Text = "Drag to rotate"
+            previewConnection = RunService.PreRender:Connect(function(dt)
+                if autoRotate and not previewDrag then yaw = (yaw + dt * 0.55) % (math.pi * 2) updateCamera() end
+            end)
+        end)
+        if desc then desc:Destroy() end
+        if model and (not ok or state.stopped or epoch ~= previewEpoch) then model:Destroy() end
+        if not ok and not state.stopped and epoch == previewEpoch then
+            modalTitle.Text = "Preview failed"
+            hint.Text = tostring(err):match("[^\n]+$") or "Unable to load avatar"
+            warn("[Avatar Changer] Preview: " .. tostring(err))
+        end
+    end)
+end)
+connect(gui.Destroying, clearPreview)
+
 connect(applyButton.Activated, function() task.spawn(loadAvatar, input.Text) end)
 connect(input.FocusLost, function(enterPressed) if enterPressed then task.spawn(loadAvatar, input.Text) end end)
 connect(restoreButton.Activated, function()
     state.version = state.version + 1
     state.selectedSnapshot = nil
     state:ClearAvatar()
+    updateFavoriteButton()
     setStatus("Original appearance and animations restored.")
 end)
 connect(close.Activated, function() state:Stop() end)
