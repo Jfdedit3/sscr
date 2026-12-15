@@ -7,15 +7,20 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.2"
+local VERSION = "0.0.0.0.3"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
+local logBuffer = {}
+local logRevision = 0
 local function log(level, category, ...)
     local fields = {string.format("%s [%s] [%s] [+%.2fs]", LOG_PREFIX, level, category, os.clock() - startedAt)}
     for i = 1, select("#", ...) do
         table.insert(fields, tostring(select(i, ...)))
     end
     local message = table.concat(fields, " ")
+    table.insert(logBuffer, {level = level, text = message})
+    if #logBuffer > 300 then table.remove(logBuffer, 1) end
+    logRevision = logRevision + 1
     if level == "WARN" or level == "ERROR" then warn(message) else print(message) end
 end
 local function vec(v)
@@ -157,6 +162,7 @@ local status = create("TextLabel", {
 local function setStatus(message, failed)
     if state.stopped then return end
     status.Text = message
+    if state.onStatus then state.onStatus(message, failed) end
     log(failed and "ERROR" or "INFO", "STATUS", message)
     status.TextColor3 = failed and Color3.fromRGB(255, 130, 145)
         or Color3.fromRGB(180, 185, 200)
@@ -770,7 +776,7 @@ local function loadAvatar(target)
             local subject = camera and camera.CameraSubject
             local unusual = drift > 1 or math.abs(root.Position.Y - lastRootY) > 4
             local interval = now - diagnosticStart < 15 and 0.5 or 2
-            if now - lastDiagnostic >= interval or ((unusual or subject ~= lastSubject) and now - lastDiagnostic >= 0.25) then
+            if (not state.settings or state.settings.debug or unusual) and (now - lastDiagnostic >= interval or ((unusual or subject ~= lastSubject) and now - lastDiagnostic >= 0.25)) then
                 lastDiagnostic = now
                 local camType = camera and camera.CameraType.Name or "nil"
                 log(unusual and "WARN" or "INFO", "MOTION",
@@ -826,6 +832,7 @@ local function loadAvatar(target)
         input.Text = snapshot.Username
         state.skippedAccessories = skippedAccessories
         if state.recordHistory then state.recordHistory(snapshot) end
+        if state.onApplied then state.onApplied(snapshot) end
         setStatus("Applied @" .. snapshot.Username .. " | " .. tostring(#snapshot.Accessories)
             .. " captured, " .. tostring(#skippedAccessories) .. " skipped\n" .. sharedStatus)
     end)
@@ -1092,8 +1099,8 @@ local function showLibrary(favorites)
         end)
     end
 end
-connect(historyButton.Activated, function() showLibrary(false) end)
-connect(favoritesButton.Activated, function() showLibrary(true) end)
+connect(historyButton.Activated, function() if state.openLibrary then state.openLibrary(false) else showLibrary(false) end end)
+connect(favoritesButton.Activated, function() if state.openLibrary then state.openLibrary(true) else showLibrary(true) end end)
 connect(animationButton.Activated, function()
     openModal("Local animation selector", false)
     local snapshot = state.selectedSnapshot
@@ -1112,10 +1119,12 @@ connect(animationButton.Activated, function()
         end
     end
 end)
-connect(previewButton.Activated, function()
+local function requestPreview()
     local query = input.Text:match("^%s*(.-)%s*$"):gsub("^@", "")
-    if query == "" then setStatus("Enter a username or UserId.", true) return end
-    openModal("3D preview - loading...", true)
+    if query == "" then
+        if state.compareOriginal then query = player.Name else setStatus("Enter a username or UserId.", true) return end
+    end
+    if state.openEmbeddedPreview then state.openEmbeddedPreview() else openModal("3D preview - loading...", true) end
     hint.Text = "Loading avatar..."
     local epoch = previewEpoch
     task.spawn(function()
@@ -1124,7 +1133,11 @@ connect(previewButton.Activated, function()
             local snapshot = state.selectedSnapshot
             local rig
             local name
-            if snapshot and (query:lower() == snapshot.Username:lower() or query == tostring(snapshot.UserId)) then
+            if state.compareOriginal then
+                local h = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+                assert(h, "Original character unavailable")
+                desc, rig, name = h:GetAppliedDescription(), h.RigType, player.Name .. " (original)"
+            elseif snapshot and (query:lower() == snapshot.Username:lower() or query == tostring(snapshot.UserId)) then
                 desc, rig, name = restoreDescription(snapshot), Enum.HumanoidRigType[snapshot.RigType], snapshot.Username
             else
                 local userId = query:match("^%d+$") and tonumber(query) or Players:GetUserIdFromNameAsync(query)
@@ -1158,8 +1171,9 @@ connect(previewButton.Activated, function()
             updateCamera()
             modalTitle.Text = "3D preview @" .. name
             hint.Text = "Drag to rotate"
+            if state.onPreview then state.onPreview(name, rig, desc) end
             previewConnection = RunService.PreRender:Connect(function(dt)
-                if autoRotate and not previewDrag then yaw = (yaw + dt * 0.55) % (math.pi * 2) updateCamera() end
+                if autoRotate and not previewDrag and (not state.previewIsVisible or state.previewIsVisible()) then yaw = (yaw + dt * 0.55) % (math.pi * 2) updateCamera() end
             end)
         end)
         if desc then desc:Destroy() end
@@ -1167,10 +1181,12 @@ connect(previewButton.Activated, function()
         if not ok and not state.stopped and epoch == previewEpoch then
             modalTitle.Text = "Preview failed"
             hint.Text = tostring(err):match("[^\n]+$") or "Unable to load avatar"
+            if state.onPreviewError then state.onPreviewError(hint.Text) end
             warn("[Avatar Changer] Preview: " .. tostring(err))
         end
     end)
-end)
+end
+connect(previewButton.Activated, function() state.compareOriginal = false requestPreview() end)
 connect(gui.Destroying, function()
     if not state.stopped then
         state.gui = nil
@@ -1178,13 +1194,479 @@ connect(gui.Destroying, function()
     end
 end)
 
+
+-- Studio UI: reuse the existing engine controls and preview, never duplicate the morph engine.
+do
+    local configPath = "sscr_studio_settings.json"
+    local defaultsUI = {lang="en", theme="dark", accent="violet", compact=false,
+        rotate=true, remember=true, respawn=true, debug=true, shortcut="RightShift",
+        width=460, height=610, x=40, y=80}
+    local settings = table.clone(defaultsUI)
+    local storedUI = env.SSCRStudioSettings
+    if type(readfile) == "function" then
+        local ok, value = pcall(function() return HttpService:JSONDecode(readfile(configPath)) end)
+        if ok and type(value) == "table" then storedUI = value end
+    end
+    if type(storedUI) == "table" then
+        for k,v in pairs(defaultsUI) do
+            if type(storedUI[k]) == type(v) then settings[k] = storedUI[k] end
+        end
+    end
+    if settings.lang ~= "fr" then settings.lang = "en" end
+    if settings.theme ~= "light" then settings.theme = "dark" end
+    local accents = {violet=Color3.fromRGB(120,86,232), blue=Color3.fromRGB(52,139,250),
+        green=Color3.fromRGB(35,150,108), pink=Color3.fromRGB(201,82,150)}
+    if not accents[settings.accent] then settings.accent="violet" end
+    state.settings = settings
+    local function saveUI()
+        env.SSCRStudioSettings = settings
+        if type(writefile) == "function" then
+            local ok, err = pcall(function() writefile(configPath,HttpService:JSONEncode(settings)) end)
+            if not ok then warn(LOG_PREFIX .. " settings save failed: " .. tostring(err)) end
+        end
+    end
+    local function tr(en,fr) return settings.lang=="fr" and fr or en end
+    local themed = {}
+    local function paint(obj,role)
+        themed[obj]=role
+        return obj
+    end
+    local function palette()
+        if settings.theme=="light" then
+            return {bg=Color3.fromRGB(237,239,247), panel=Color3.fromRGB(255,255,255),
+                control=Color3.fromRGB(219,225,238), text=Color3.fromRGB(32,38,53),
+                muted=Color3.fromRGB(77,88,109), accent=accents[settings.accent]}
+        end
+        return {bg=Color3.fromRGB(17,19,27),panel=Color3.fromRGB(27,30,41),
+            control=Color3.fromRGB(38,42,55),text=Color3.fromRGB(244,245,251),
+            muted=Color3.fromRGB(172,179,199),accent=accents[settings.accent]}
+    end
+    local function recolor()
+        local p=palette()
+        for obj,role in pairs(themed) do
+            if not obj.Parent then themed[obj]=nil
+            elseif role=="text" then obj.TextColor3=p.text
+            elseif role=="muted" then obj.TextColor3=p.muted
+            else
+                obj.BackgroundColor3=p[role]
+                if obj:IsA("TextButton") or obj:IsA("TextBox") then
+                    obj.TextColor3=role=="accent" and Color3.new(1,1,1) or p.text
+                end
+            end
+        end
+    end
+    local function txt(parent,text,x,y,w,h,size,muted)
+        return paint(create("TextLabel",{BackgroundTransparency=1,Position=UDim2.fromOffset(x,y),
+            Size=UDim2.new(w, -x, 0,h),Text=text,Font=Enum.Font.Gotham,TextSize=size or 13,
+            TextColor3=Color3.new(1,1,1),TextXAlignment=Enum.TextXAlignment.Left,
+            TextTruncate=Enum.TextTruncate.AtEnd},parent),muted and "muted" or "text")
+    end
+    local function btn(parent,text,pos,size,accent)
+        local b=button(text,0,0,100,parent)
+        b.Position,b.Size=pos,size
+        return paint(b,accent and "accent" or "control")
+    end
+    local function frame(parent,pos,size)
+        return create("Frame",{Position=pos,Size=size,BackgroundTransparency=1},parent)
+    end
+    local function scroll(parent,pos,size)
+        local v=create("ScrollingFrame",{Position=pos,Size=size,BackgroundTransparency=1,
+            BorderSizePixel=0,ScrollBarThickness=4,CanvasSize=UDim2.new(),
+            AutomaticCanvasSize=Enum.AutomaticSize.Y},parent)
+        create("UIListLayout",{Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder},v)
+        return v
+    end
+    local function clearRows(v)
+        for _,c in ipairs(v:GetChildren()) do
+            if c:IsA("GuiObject") then c:Destroy() end
+        end
+    end
+    local function row(parent,text,callback)
+        local b=btn(parent,text,UDim2.new(),UDim2.new(1,-6,0,36))
+        b.Activated:Connect(callback)
+        return b
+    end
+    local function viewportSize()
+        return workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(800,650)
+    end
+    local function clampWindow()
+        local v=viewportSize()
+        local maxW,maxH=math.max(240,v.X-12),math.max(160,v.Y-65)
+        local w=math.clamp(settings.width,math.min(320,maxW),maxW)
+        local h=math.clamp(settings.height,math.min(440,maxH),maxH)
+        settings.width,settings.height=w,h
+        local x=math.clamp(settings.x,0,math.max(0,v.X-w))
+        local y=math.clamp(settings.y,0,math.max(0,v.Y-h-36))
+        settings.x,settings.y=x,y
+        window.Position=UDim2.fromOffset(x,y)
+        window.Size=UDim2.fromOffset(w,h)
+    end
+    if not settings.remember then
+        settings.width,settings.height,settings.x,settings.y=460,610,40,80
+    end
+    paint(window,"bg")
+    paint(title,"text")
+    title.Text="SSCR Studio | " .. VERSION
+    title.TextSize=15
+    title.Size=UDim2.new(1,-92,0,42)
+    paint(close,"control")
+    local minimize=btn(window,"-",UDim2.new(1,-77,0,5),UDim2.fromOffset(32,32))
+    local minimized=false
+    local tabs=frame(window,UDim2.fromOffset(10,45),UDim2.new(1,-20,0,34))
+    local pages=frame(window,UDim2.fromOffset(10,88),UDim2.new(1,-20,1,-127))
+    local names={"Avatar","Library","Settings","Logs"}
+    local page, tabButton = {}, {}
+    local active="Avatar"
+    for i,name in ipairs(names) do
+        page[name]=frame(pages,UDim2.new(),UDim2.fromScale(1,1))
+        page[name].Visible=i==1
+        tabButton[name]=btn(tabs,name,UDim2.new((i-1)/4,2,0,0),UDim2.new(1/4,-4,1,0),i==1)
+    end
+    local footer=paint(status,"muted")
+    footer.Position,footer.Size=UDim2.new(0,10,1,-37),UDim2.new(1,-20,0,33)
+    footer.TextXAlignment=Enum.TextXAlignment.Left
+    local progress=paint(create("Frame",{BorderSizePixel=0,Position=UDim2.new(0,10,1,-40),
+        Size=UDim2.new(1,-20,0,3)},window),"control")
+    local fill=paint(create("Frame",{BorderSizePixel=0,Size=UDim2.fromScale(0,1)},progress),"accent")
+    local resizeGrip=btn(window,"/",UDim2.new(1,-24,1,-22),UDim2.fromOffset(22,20))
+    resizeGrip.Active=true
+    local resizing,startSize,startPoint
+    connect(resizeGrip.InputBegan,function(e)
+        if e.UserInputType==Enum.UserInputType.MouseButton1 or e.UserInputType==Enum.UserInputType.Touch then
+            resizing,startSize,startPoint=e,window.AbsoluteSize,e.Position
+        end
+    end)
+    connect(UserInputService.InputChanged,function(e)
+        if resizing and (e==resizing or (resizing.UserInputType==Enum.UserInputType.MouseButton1 and e.UserInputType==Enum.UserInputType.MouseMovement)) then
+            local d=e.Position-startPoint
+            settings.width,settings.height=startSize.X+d.X,startSize.Y+d.Y
+            clampWindow()
+        end
+    end)
+    connect(UserInputService.InputEnded,function(e)
+        if resizing==e then resizing=nil saveUI() end
+        if e.UserInputType==Enum.UserInputType.MouseButton1 or e.UserInputType==Enum.UserInputType.Touch then
+            if not minimized then
+                settings.x,settings.y=window.Position.X.Offset,window.Position.Y.Offset
+                clampWindow()
+                if settings.remember then saveUI() end
+            end
+        end
+    end)
+    local function toggleMin()
+        minimized=not minimized
+        tabs.Visible,pages.Visible,footer.Visible,progress.Visible,resizeGrip.Visible=not minimized,not minimized,not minimized,not minimized,not minimized
+        if minimized then window.Size=UDim2.fromOffset(settings.width,42) else clampWindow() end
+        minimize.Text=minimized and "+" or "-"
+    end
+    connect(minimize.Activated,toggleMin)
+    connect(UserInputService.InputBegan,function(e,processed)
+        if not processed and not UserInputService:GetFocusedTextBox() and e.KeyCode.Name==settings.shortcut then
+            toggleMin()
+        end
+    end)
+    clampWindow()
+    -- Permanent avatar viewport and controls.
+    local a=page.Avatar
+    local search=btn(a,"Search",UDim2.new(1,-86,0,0),UDim2.fromOffset(86,36),true)
+    input.Parent=a
+    input.Position,input.Size=UDim2.new(),UDim2.new(1,-94,0,36)
+    paint(input,"control")
+    local avatarPanel=paint(frame(a,UDim2.fromOffset(0,44),UDim2.new(1,0,1,-194)),"panel")
+    avatarPanel.BackgroundTransparency=0
+    corner(avatarPanel)
+    viewport.Parent=avatarPanel
+    viewport.Position,viewport.Size=UDim2.fromOffset(6,6),UDim2.new(1,-12,1,-52)
+    viewport.Visible=true
+    viewport.ZIndex=1
+    paint(viewport,"bg")
+    hint.Parent=avatarPanel
+    hint.Position,hint.Size=UDim2.new(0,8,1,-40),UDim2.new(1,-16,0,16)
+    hint.Visible,hint.ZIndex=true,2
+    hint.Text="Search an avatar to preview"
+    paint(hint,"muted")
+    local controls=frame(avatarPanel,UDim2.new(0,6,1,-22),UDim2.new(1,-12,0,22))
+    local zoomOut=btn(controls,"-",UDim2.new(0,0,0,0),UDim2.new(.2,-3,1,0))
+    local zoomIn=btn(controls,"+",UDim2.new(.2,0,0,0),UDim2.new(.2,-3,1,0))
+    local turn=btn(controls,"180",UDim2.new(.4,0,0,0),UDim2.new(.2,-3,1,0))
+    local compare=btn(controls,"Before",UDim2.new(.6,0,0,0),UDim2.new(.4,0,1,0))
+    connect(zoomOut.Activated,function() if distance then distance=math.min(100,distance*1.15) updateCamera() end end)
+    connect(zoomIn.Activated,function() if distance then distance=math.max(1,distance/1.15) updateCamera() end end)
+    connect(turn.Activated,function() yaw=yaw+math.pi updateCamera() end)
+    connect(compare.Activated,function()
+        state.compareOriginal=not state.compareOriginal
+        compare.Text=state.compareOriginal and tr("After","Apres") or tr("Before","Avant")
+        requestPreview()
+    end)
+    local details=txt(a,tr("No avatar selected","Aucun avatar"),0,0,1,24,14)
+    details.Position=UDim2.new(0,0,1,-144)
+    local info=txt(a,"",0,0,1,22,12,true)
+    info.Position=UDim2.new(0,0,1,-120)
+    local function place(b,x,y,w,accent)
+        b.Parent=a
+        b.Position,b.Size=UDim2.new(x,2,1,y),UDim2.new(w,-4,0,32)
+        paint(b,accent and "accent" or "control")
+    end
+    place(applyButton,0,-94,.5,true)
+    place(restoreButton,.5,-94,.5)
+    place(saveButton,0,-58,1/3)
+    place(copyButton,1/3,-58,1/3)
+    place(idsButton,2/3,-58,1/3)
+    place(animationButton,0,-22,.5)
+    place(favoriteButton,.5,-22,.5)
+    animationButton.Size=UDim2.new(.5,-4,0,24)
+    favoriteButton.Size=UDim2.new(.5,-4,0,24)
+    previewButton.Visible=false
+    historyButton.Visible=false
+    favoritesButton.Visible=false
+    local assets=btn(a,"Assets",UDim2.new(1,-70,1,-144),UDim2.fromOffset(70,24))
+    details.Size=UDim2.new(1,-76,0,24)
+    connect(assets.Activated,function()
+        local snap=state.selectedSnapshot
+        if not snap then setStatus(tr("Apply an avatar first.","Applique un avatar."),true) return end
+        openModal(tr("Accessories","Accessoires"),false)
+        for _,entry in ipairs(unpackValue(snap.Accessories)) do
+            local id=entry.AssetId
+            local b=rowButton("       "..tostring(entry.AccessoryType).." | "..tostring(id),function()
+                local clip=setclipboard or toclipboard
+                if type(clip)=="function" then pcall(clip,tostring(id)) else showText("Asset ID",tostring(id)) end
+            end)
+            create("ImageLabel",{BackgroundTransparency=1,Position=UDim2.fromOffset(3,3),
+                Size=UDim2.fromOffset(34,34),Image="rbxthumb://type=Asset&id="..tostring(id).."&w=150&h=150",ZIndex=23},b)
+        end
+    end)
+    state.openEmbeddedPreview=function()
+        clearPreview()
+        viewport.Visible=true
+        hint.Text=tr("Loading avatar...","Chargement...")
+        fill.Size=UDim2.fromScale(.35,1)
+    end
+    state.previewIsVisible=function() return active=="Avatar" and not minimized and not modal.Visible end
+    state.onPreview=function(name,rig,desc)
+        details.Text="@"..name
+        info.Text=rig.Name.." | "..#desc:GetAccessories(true).." "..tr("accessories","accessoires")
+        fill.Size=UDim2.fromScale(1,1)
+    end
+    state.onPreviewError=function(message) fill.Size=UDim2.fromScale(0,1) log("WARN","PREVIEW",message) end
+    local function searchAvatar()
+        state.compareOriginal=false
+        compare.Text=tr("Before","Avant")
+        requestPreview()
+    end
+    connect(search.Activated,searchAvatar)
+    state.onApplied=function(snapshot)
+        details.Text="@"..snapshot.Username
+        info.Text=snapshot.RigType.." | "..#snapshot.Accessories.." "..tr("accessories","accessoires")
+        if active=="Avatar" then searchAvatar() end
+    end
+    state.onRestored=function()
+        state.compareOriginal=false
+        compare.Text=tr("Before","Avant")
+    end
+    state.onStatus=function(message,failed)
+        local lower=message:lower()
+        local p=failed and 0 or lower:find("loading",1,true) and .25 or 1
+        fill.Size=UDim2.fromScale(p,1)
+    end
+    -- Library page with filtering, sorting and lazy Roblox thumbnail URLs.
+    local lib=page.Library
+    local filter=paint(create("TextBox",{Position=UDim2.new(),Size=UDim2.new(1,-90,0,34),
+        BackgroundColor3=Color3.new(),Text="",PlaceholderText="Search...",ClearTextOnFocus=false,
+        Font=Enum.Font.Gotham,TextSize=14},lib),"control")
+    corner(filter)
+    local sort=btn(lib,"Recent",UDim2.new(1,-84,0,0),UDim2.fromOffset(84,34))
+    local fav=btn(lib,"Favorites",UDim2.fromOffset(0,42),UDim2.new(.5,-4,0,32),true)
+    local hist=btn(lib,"History",UDim2.new(.5,4,0,42),UDim2.new(.5,-4,0,32))
+    local cards=scroll(lib,UDim2.fromOffset(0,82),UDim2.new(1,0,1,-82))
+    local showingFavorites,alphabetical=true,false
+    local function renderLibrary()
+        clearRows(cards)
+        local source=showingFavorites and library.favorites or library.history
+        local entries=table.clone(source)
+        if alphabetical then table.sort(entries,function(x,y) return x.Username:lower()<y.Username:lower() end) end
+        local q=filter.Text:lower()
+        for _,entry in ipairs(entries) do
+            if q=="" or entry.Username:lower():find(q,1,true) or tostring(entry.UserId):find(q,1,true) then
+                local b=row(cards,"          @"..entry.Username.."  |  "..entry.UserId,function()
+                    input.Text=tostring(entry.UserId)
+                    state.switchTab("Avatar")
+                    searchAvatar()
+                end)
+                b.Size=UDim2.new(1,-6,0,48)
+                create("ImageLabel",{BackgroundTransparency=1,Position=UDim2.fromOffset(4,4),
+                    Size=UDim2.fromOffset(40,40),Image="rbxthumb://type=AvatarHeadShot&id="..entry.UserId.."&w=150&h=150"},b)
+            end
+        end
+        if #entries==0 then row(cards,tr("No avatars","Aucun avatar"),function() end) end
+        recolor()
+    end
+    connect(filter:GetPropertyChangedSignal("Text"),renderLibrary)
+    connect(sort.Activated,function() alphabetical=not alphabetical sort.Text=alphabetical and "A-Z" or tr("Recent","Recents") renderLibrary() end)
+    connect(fav.Activated,function() showingFavorites=true renderLibrary() end)
+    connect(hist.Activated,function() showingFavorites=false renderLibrary() end)
+    state.openLibrary=function(favorites) showingFavorites=favorites state.switchTab("Library") end
+    -- Settings page.
+    local settingsList=scroll(page.Settings,UDim2.new(),UDim2.fromScale(1,1))
+    local function renderSettings()
+        clearRows(settingsList)
+        local function toggle(key,en,fr,callback)
+            row(settingsList,tr(en,fr)..": "..(settings[key] and "ON" or "OFF"),function()
+                settings[key]=not settings[key]
+                if callback then callback() end
+                saveUI()
+                renderSettings()
+            end)
+        end
+        row(settingsList,tr("Language","Langue")..": "..settings.lang:upper(),function()
+            settings.lang=settings.lang=="en" and "fr" or "en"
+            saveUI()
+            state.localize()
+            renderSettings()
+        end)
+        row(settingsList,tr("Theme","Theme")..": "..settings.theme,function()
+            settings.theme=settings.theme=="dark" and "light" or "dark" saveUI() renderSettings()
+        end)
+        row(settingsList,tr("Accent color","Couleur accent")..": "..settings.accent,function()
+            local order={"violet","blue","green","pink"}
+            local i=table.find(order,settings.accent) or 1
+            settings.accent=order[i%#order+1] saveUI() renderSettings()
+        end)
+        toggle("compact","Compact mode","Mode compact",function()
+            settings.width=settings.compact and 350 or 460
+            settings.height=settings.compact and 470 or 610
+            clampWindow()
+        end)
+        toggle("rotate","Auto rotate","Rotation auto",function() autoRotate=settings.rotate end)
+        toggle("remember","Remember window","Memoriser fenetre")
+        toggle("respawn","Restore after respawn","Restaurer apres respawn")
+        toggle("debug","Verbose motion logs","Logs mouvement")
+        row(settingsList,tr("Shortcut","Raccourci")..": "..settings.shortcut,function()
+            local keys={"RightShift","RightControl","F8","F10"}
+            settings.shortcut=keys[(table.find(keys,settings.shortcut) or 1)%#keys+1]
+            saveUI() renderSettings()
+        end)
+        row(settingsList,tr("Check for updates","Verifier mises a jour"),function()
+            setStatus(tr("Checking GitHub...","Verification GitHub..."))
+            task.spawn(function()
+                local ok,source=pcall(function()
+                    return game:HttpGet("https://raw.githubusercontent.com/Jfdedit3/sscr/main/script.lua?t="..os.time())
+                end)
+                if state.stopped then return end
+                local latest=ok and source:match('local VERSION = "([%d%.]+)"')
+                if not latest then setStatus(tr("Update check failed","Verification impossible"),true)
+                elseif latest==VERSION then setStatus(tr("Up to date","A jour").." | "..VERSION)
+                else setStatus(tr("GitHub version: ","Version GitHub : ")..latest.." | "..tr("Reload manually","Relance manuelle")) end
+            end)
+        end)
+        recolor()
+    end
+    -- Bounded integrated console with severity filtering and exports.
+    local lp=page.Logs
+    local levels={"ALL","INFO","WARN","ERROR"}
+    local selectedLevel="ALL"
+    local filterBtns={}
+    local logRows=scroll(lp,UDim2.fromOffset(0,42),UDim2.new(1,0,1,-84))
+    local rendered=-1
+    local function getLogText()
+        local lines={}
+        for _,entry in ipairs(logBuffer) do
+            if selectedLevel=="ALL" or entry.level==selectedLevel then table.insert(lines,entry.text) end
+        end
+        return table.concat(lines,"\n")
+    end
+    local function renderLogs()
+        clearRows(logRows)
+        for _,entry in ipairs(logBuffer) do
+            if selectedLevel=="ALL" or entry.level==selectedLevel then
+                create("TextLabel",{BackgroundTransparency=1,Size=UDim2.new(1,-8,0,20),
+                    AutomaticSize=Enum.AutomaticSize.Y,TextWrapped=true,Text=entry.text,
+                    Font=Enum.Font.Code,TextSize=11,TextXAlignment=Enum.TextXAlignment.Left,
+                    TextColor3=entry.level=="ERROR" and Color3.fromRGB(240,110,120)
+                    or entry.level=="WARN" and Color3.fromRGB(218,169,72) or palette().text},logRows)
+            end
+        end
+        rendered=logRevision
+        task.defer(function()
+            if logRows.Parent then logRows.CanvasPosition=Vector2.new(0,math.max(0,logRows.AbsoluteCanvasSize.Y-logRows.AbsoluteWindowSize.Y)) end
+        end)
+    end
+    for i,level in ipairs(levels) do
+        local b=btn(lp,level,UDim2.new((i-1)/4,2,0,0),UDim2.new(1/4,-4,0,34),i==1)
+        filterBtns[level]=b
+        connect(b.Activated,function()
+            selectedLevel=level
+            for name,obj in pairs(filterBtns) do paint(obj,name==level and "accent" or "control") end
+            recolor() renderLogs()
+        end)
+    end
+    local copyLog=btn(lp,"Copy",UDim2.new(0,0,1,-34),UDim2.new(1/3,-4,0,34))
+    local saveLog=btn(lp,"Save TXT",UDim2.new(1/3,2,1,-34),UDim2.new(1/3,-4,0,34))
+    local clearLog=btn(lp,"Clear",UDim2.new(2/3,2,1,-34),UDim2.new(1/3,-4,0,34))
+    connect(copyLog.Activated,function()
+        local clip=setclipboard or toclipboard
+        if type(clip)=="function" then local ok=pcall(clip,getLogText()) if ok then return end end
+        showText("Logs",getLogText())
+    end)
+    connect(saveLog.Activated,function()
+        local name="SSCR_"..VERSION.."_"..os.time()..".txt"
+        if type(writefile)=="function" then
+            local ok=pcall(writefile,name,getLogText())
+            if ok then setStatus("Saved: "..name) return end
+        end
+        showText("Logs",getLogText())
+    end)
+    connect(clearLog.Activated,function() table.clear(logBuffer) logRevision=logRevision+1 renderLogs() end)
+    local timer=0
+    connect(RunService.Heartbeat,function(dt)
+        if active~="Logs" or minimized then return end
+        timer=timer+dt
+        if timer>.5 then timer=0 if rendered~=logRevision then renderLogs() end end
+    end)
+    state.switchTab=function(name)
+        active=name
+        for k,v in pairs(page) do v.Visible=k==name paint(tabButton[k],k==name and "accent" or "control") end
+        if name=="Library" then renderLibrary()
+        elseif name=="Settings" then renderSettings()
+        elseif name=="Logs" then renderLogs() end
+        recolor()
+    end
+    for name,b in pairs(tabButton) do connect(b.Activated,function() state.switchTab(name) end) end
+    state.localize=function()
+        tabButton.Avatar.Text="Avatar"
+        tabButton.Library.Text=tr("Library","Biblio")
+        tabButton.Settings.Text=tr("Settings","Reglages")
+        tabButton.Logs.Text=tr("Logs","Console")
+        input.PlaceholderText=tr("Roblox username / UserId","Pseudo Roblox / ID")
+        search.Text=tr("Search","Chercher")
+        applyButton.Text=tr("Apply avatar","Appliquer")
+        restoreButton.Text=tr("Restore","Restaurer")
+        saveButton.Text=tr("Save Lua","Sauver Lua")
+        copyButton.Text=tr("Copy Lua","Copier Lua")
+        idsButton.Text="Asset IDs"
+        fav.Text=tr("Favorites","Favoris")
+        hist.Text=tr("History","Historique")
+        filter.PlaceholderText=tr("Search avatars...","Chercher...")
+        copyLog.Text=tr("Copy","Copier")
+        saveLog.Text=tr("Save TXT","Sauver TXT")
+        clearLog.Text=tr("Clear","Effacer")
+    end
+    -- Keep embedded preview independent from the modal used by lists.
+    local oldClose=closeModal
+    state.localize()
+    autoRotate=settings.rotate
+    recolor()
+    state.switchTab("Avatar")
+    log("INFO","STUDIO","Tabs, embedded preview, settings and log console ready")
+end
+
 connect(applyButton.Activated, function() task.spawn(loadAvatar, input.Text) end)
-connect(input.FocusLost, function(enterPressed) if enterPressed then task.spawn(loadAvatar, input.Text) end end)
+connect(input.FocusLost, function(enterPressed) if enterPressed then state.compareOriginal=false requestPreview() end end)
 connect(restoreButton.Activated, function()
     state.version = state.version + 1
     state.selectedSnapshot = nil
     state:ClearAvatar()
     updateFavoriteButton()
+    if state.onRestored then state.onRestored() end
     setStatus("Original appearance and animations restored.")
 end)
 connect(close.Activated, function() state:Stop() end)
@@ -1231,7 +1713,7 @@ connect(player.CharacterAdded, function(character)
     state.version = state.version + 1
     local version = state.version
     state:ClearAvatar()
-    if snapshot then
+    if snapshot and (not state.settings or state.settings.respawn) then
         task.spawn(function()
             local humanoid = character:WaitForChild("Humanoid", 15)
             local root = character:WaitForChild("HumanoidRootPart", 15)
