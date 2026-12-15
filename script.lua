@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.17"
+local VERSION = "0.0.0.0.18"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -2822,21 +2822,67 @@ do
             end)
             return vp
         end
-        local comparisonModes={"idle","walk","run","jump","fall","climb","swim","swimidle","sit"}
+        local comparisonModes={"idle","walk","run","jump","fall","climb","swim","swimidle","sit","mood","staticface"}
         local scaleKeys={"HeightScale","WidthScale","DepthScale","HeadScale","BodyTypeScale","ProportionScale"}
+        local compareCategories={"Accessories","Clothing","Body parts"}
+        local compareAnimationProperties=table.clone(animationProperties)
+        compareAnimationProperties.mood="MoodAnimation"
+        compareAnimationProperties.staticface="StaticFacialAnimation"
+        local function numericId(value)
+            local id=tonumber(tostring(value or ""):match("%d+"))
+            return id and id>0 and id or nil
+        end
+        local function animationRecord(snap,mode)
+            local p=compareAnimationProperties[mode]
+            local catalog=p and numericId(snap.Properties[p]) or nil
+            local clip=snap.AnimationIds and numericId(snap.AnimationIds[mode]) or nil
+            local standard=defaults[snap.RigType] and numericId(defaults[snap.RigType][mode])
+            return {catalogId=catalog,clipId=clip,standardClipId=not catalog and not clip and standard or nil}
+        end
         local function animationValue(snap,mode)
-            local p=animationProperties[mode]
-            local raw=snap.AnimationIds and snap.AnimationIds[mode] or (p and snap.Properties[p])
-            local id=tonumber(tostring(raw or ""):match("%d+"))
-            if id and id>0 then return tostring(id) end
-            local fallback=defaults[snap.RigType] and defaults[snap.RigType][mode]
-            return fallback and tostring(fallback) or "-"
+            local a=animationRecord(snap,mode)
+            if a.clipId then return tostring(a.clipId).." (clip)" end
+            if a.catalogId then return tostring(a.catalogId).." (catalog)" end
+            return a.standardClipId and tostring(a.standardClipId).." (standard)" or "-"
+        end
+        local function sameAnimation(a,b)
+            -- Unresolved clip IDs are not proof of a different animation.
+            if a.catalogId~=b.catalogId then return false end
+            if a.clipId and b.clipId then return a.clipId==b.clipId end
+            if not a.catalogId and not b.catalogId then
+                return (a.clipId or a.standardClipId)==(b.clipId or b.standardClipId)
+            end
+            return true
+        end
+        local function animationLine(a)
+            return "catalog: "..tostring(a.catalogId or "-").." | clip: "..tostring(a.clipId or "-")
+                ..(a.standardClipId and " | standard: "..a.standardClipId or "")
+        end
+        local function rounded(v)
+            local n=tonumber(v)
+            return n and math.round(n*100)/100 or nil
+        end
+        local function scaleText(v)
+            local n=rounded(v)
+            return n and string.format("%.2f",n) or "-"
+        end
+        local function appearanceEntries(snap)
+            local out={}
+            for _,e in ipairs(entries(snap)) do
+                if e.cat~="Animations" then
+                    e.group=e.property and (e.cat=="Clothing" and "Clothing" or "Body parts")
+                        or (e.cat=="Clothing" and "Clothing" or "Accessories")
+                    e.key=e.kind..":"..tostring(e.id)
+                    table.insert(out,e)
+                end
+            end
+            return out
         end
         local function diffData(left,right)
             local old,new,rows={},{},{}
             local added,removed,common=0,0,0
-            for _,e in ipairs(entries(left)) do old[e.kind..":"..e.id]=e end
-            for _,e in ipairs(entries(right)) do new[e.kind..":"..e.id]=e end
+            for _,e in ipairs(appearanceEntries(left)) do old[e.key]=e end
+            for _,e in ipairs(appearanceEntries(right)) do new[e.key]=e end
             for key,e in pairs(old) do
                 if new[key] then common=common+1 table.insert(rows,{e=e,status="Common"})
                 else removed=removed+1 table.insert(rows,{e=e,status="Before only"}) end
@@ -2845,6 +2891,7 @@ do
                 if not old[key] then added=added+1 table.insert(rows,{e=e,status="After only"}) end
             end
             table.sort(rows,function(x,y)
+                if x.e.group~=y.e.group then return x.e.group<y.e.group end
                 if x.status~=y.status then
                     local rank={["Before only"]=1,["After only"]=2,Common=3}
                     return rank[x.status]<rank[y.status]
@@ -2853,29 +2900,192 @@ do
                 return x.e.id<y.e.id
             end)
             local animChanges,bodyChanges=0,0
-            for _,m in ipairs(comparisonModes) do if animationValue(left,m)~=animationValue(right,m) then animChanges=animChanges+1 end end
+            for _,m in ipairs(comparisonModes) do if not sameAnimation(animationRecord(left,m),animationRecord(right,m)) then animChanges=animChanges+1 end end
             for _,k in ipairs(scaleKeys) do
-                if math.abs((tonumber(left.Properties[k]) or 0)-(tonumber(right.Properties[k]) or 0))>.0001 then bodyChanges=bodyChanges+1 end
+                if rounded(left.Properties[k])~=rounded(right.Properties[k]) then bodyChanges=bodyChanges+1 end
             end
             return rows,added,removed,common,animChanges,bodyChanges
         end
-        local function diffText(left,right)
-            local rows,added,removed,common=diffData(left,right)
-            local lines={"Before: @"..left.Username,"After: @"..right.Username,
-                "Rig: "..left.RigType.." -> "..right.RigType,
-                "Assets: +"..added.." / -"..removed.." / "..common.." common"}
+        local function reportName(id)
+            if not id then return nil end
+            local name=assetName(id)
+            return name~=tostring(id) and name or nil
+        end
+        local function namedAsset(e)
+            return {id=e.id,kind=e.kind,category=e.group,property=e.property,name=reportName(e.id)}
+        end
+        local function namedAnimation(snap,mode)
+            local r=animationRecord(snap,mode)
+            r.catalogName=reportName(r.catalogId)
+            r.clipName=reportName(r.clipId)
+            r.standardClipName=reportName(r.standardClipId)
+            return r
+        end
+        local function namedAnimationLine(r)
+            return "catalog: "..tostring(r.catalogId or "-")..(r.catalogName and " ("..r.catalogName..")" or "")
+                .." | clip: "..tostring(r.clipId or "-")..(r.clipName and " ("..r.clipName..")" or "")
+                ..(r.standardClipId and " | standard: "..r.standardClipId or "")
+        end
+        local function makeDiffReport(left,right)
+            local rows,added,removed,common,animChanges,bodyChanges=diffData(left,right)
+            local report={schema="SSCR.diff.v1",before=copySnapshot(left),after=copySnapshot(right),
+                summary={added=added,removed=removed,common=common,animationChanges=animChanges,proportionChanges=bodyChanges},
+                assets={Accessories={},Clothing={},["Body parts"]={}},animations={},proportions={}}
             for _,r in ipairs(rows) do
-                if r.status~="Common" then table.insert(lines,r.status.." | "..r.e.kind.." | "..r.e.id) end
+                local e=namedAsset(r.e)
+                e.status=r.status
+                table.insert(report.assets[e.category],e)
             end
             for _,m in ipairs(comparisonModes) do
-                local x,y=animationValue(left,m),animationValue(right,m)
-                if x~=y then table.insert(lines,m..": "..x.." -> "..y) end
+                local x,y=namedAnimation(left,m),namedAnimation(right,m)
+                table.insert(report.animations,{mode=m,before=x,after=y,changed=not sameAnimation(x,y)})
             end
             for _,k in ipairs(scaleKeys) do
-                local x,y=left.Properties[k],right.Properties[k]
-                if x~=y then table.insert(lines,k..": "..tostring(x).." -> "..tostring(y)) end
+                local x,y=rounded(left.Properties[k]),rounded(right.Properties[k])
+                table.insert(report.proportions,{property=k,before=x,after=y,changed=x~=y})
+            end
+            return report
+        end
+        local function diffText(report)
+            local left,right=report.before,report.after
+            local n=report.summary
+            local lines={"Before: @"..left.Username,"After: @"..right.Username,
+                "Rig: "..left.RigType.." -> "..right.RigType,
+                "Appearance assets: +"..n.added.." / -"..n.removed.." / "..n.common.." common"}
+            for _,group in ipairs(compareCategories) do
+                table.insert(lines,"\n["..group.."]")
+                for _,e in ipairs(report.assets[group]) do
+                    table.insert(lines,e.status.." | "..e.kind.." | "..(e.name or "Name unavailable").." | ID: "..e.id)
+                end
+            end
+            table.insert(lines,"\n[Animations - catalog IDs and clip IDs]")
+            for _,r in ipairs(report.animations) do
+                table.insert(lines,r.mode..(r.changed and " (changed)" or " (same / unresolved)").."\n  Before: "..namedAnimationLine(r.before).."\n  After: "..namedAnimationLine(r.after))
+            end
+            table.insert(lines,"\n[Body proportions]")
+            for _,r in ipairs(report.proportions) do
+                table.insert(lines,r.property..": "..scaleText(r.before).." -> "..scaleText(r.after)..(r.changed and "" or " (same)"))
             end
             return table.concat(lines,"\n")
+        end
+        local function avatarReport(snap)
+            local lines={"Avatar: @"..snap.Username,"User ID: "..snap.UserId,"Rig: "..snap.RigType}
+            local all=appearanceEntries(snap)
+            for _,group in ipairs(compareCategories) do
+                table.insert(lines,"\n["..group.."]")
+                for _,e in ipairs(all) do
+                    if e.group==group then table.insert(lines,e.kind.." | "..(reportName(e.id) or "Name unavailable").." | ID: "..e.id) end
+                end
+            end
+            table.insert(lines,"\n[Animations]")
+            for _,m in ipairs(comparisonModes) do table.insert(lines,m.." | "..namedAnimationLine(namedAnimation(snap,m))) end
+            table.insert(lines,"\n[Body proportions]")
+            for _,k in ipairs(scaleKeys) do table.insert(lines,k..": "..scaleText(snap.Properties[k])) end
+            return table.concat(lines,"\n")
+        end
+        local function transferChoices(left,right)
+            local rows=diffData(left,right)
+            local out,seen={},{}
+            for _,r in ipairs(rows) do
+                if r.status~="Common" then
+                    local e=r.e
+                    if e.property then
+                        local key="property:"..e.property
+                        if not seen[key] then
+                            seen[key]=true
+                            table.insert(out,{key=key,group=e.group,property=e.property,
+                                oldId=left.Properties[e.property],newId=right.Properties[e.property],
+                                label=e.property..": "..tostring(left.Properties[e.property] or 0).." -> "..tostring(right.Properties[e.property] or 0),
+                                incompatible=e.group=="Body parts" and left.RigType~=right.RigType})
+                        end
+                    else
+                        table.insert(out,{key=r.status..":"..e.key,group=e.group,accessory=e,
+                            add=r.status=="After only",label=(r.status=="After only" and "+ " or "- ")..e.kind.." | "..e.id})
+                    end
+                end
+            end
+            for _,m in ipairs(comparisonModes) do
+                local x,y=animationRecord(left,m),animationRecord(right,m)
+                if not sameAnimation(x,y) then
+                    table.insert(out,{key="anim:"..m,group="Animations",mode=m,label=m..": "..animationValue(left,m).." -> "..animationValue(right,m),
+                        incompatible=left.RigType~=right.RigType})
+                end
+            end
+            for _,k in ipairs(scaleKeys) do
+                if rounded(left.Properties[k])~=rounded(right.Properties[k]) then
+                    table.insert(out,{key="scale:"..k,group="Proportions",property=k,label=k..": "..scaleText(left.Properties[k]).." -> "..scaleText(right.Properties[k]),
+                        incompatible=left.RigType~="R15" or right.RigType~="R15"})
+                end
+            end
+            return out
+        end
+        local function mergeSelected(left,right,choices,selected)
+            local merged=copySnapshot(left)
+            local count=0
+            local accessories=merged.Accessories or {}
+            local children=merged.Children or {}
+            local changedAccessories=false
+            local function accessoryKey(record)
+                local a=record.AccessoryType
+                return tostring(type(a)=="table" and a.Name or a)..":"..tostring(record.AssetId)
+            end
+            local function matchingChild(record,key)
+                return record.ClassName=="AccessoryDescription" and accessoryKey(record.Properties)==key
+            end
+            for _,c in ipairs(choices) do
+                if selected[c.key] and not c.incompatible then
+                    count=count+1
+                    if c.accessory then
+                        changedAccessories=true
+                        local key=c.accessory.key
+                        for i=#accessories,1,-1 do if accessoryKey(accessories[i])==key then table.remove(accessories,i) end end
+                        for i=#children,1,-1 do if matchingChild(children[i],key) then table.remove(children,i) end end
+                        if c.add then
+                            for _,a in ipairs(right.Accessories or {}) do
+                                if accessoryKey(a)==key then table.insert(accessories,copySnapshot(a)) break end
+                            end
+                            for _,child in ipairs(right.Children or {}) do
+                                if matchingChild(child,key) then table.insert(children,copySnapshot(child)) end
+                            end
+                        end
+                    elseif c.mode then
+                        local p=compareAnimationProperties[c.mode]
+                        if p then merged.Properties[p]=right.Properties[p] end
+                        merged.AnimationIds=merged.AnimationIds or {}
+                        merged.AnimationIds[c.mode]=right.AnimationIds and right.AnimationIds[c.mode] or nil
+                    elseif c.property then
+                        local p=c.property
+                        merged.Properties[p]=right.Properties[p]
+                        if c.group=="Body parts" and p~="Face" then
+                            local function matchBody(ch)
+                                local part=ch.ClassName=="BodyPartDescription" and ch.Properties.BodyPart
+                                return type(part)=="table" and part.Name==p
+                            end
+                            for i=#children,1,-1 do if matchBody(children[i]) then table.remove(children,i) end end
+                            for _,ch in ipairs(right.Children or {}) do if matchBody(ch) then table.insert(children,copySnapshot(ch)) end end
+                        end
+                    end
+                end
+            end
+            assert(count>0,"Select at least one compatible change")
+            if changedAccessories then
+                for _,k in ipairs({"BackAccessory","FaceAccessory","FrontAccessory","HairAccessory","HatAccessory","NeckAccessory","ShouldersAccessory","WaistAccessory"}) do merged.Properties[k]=nil end
+                local order=0
+                for _,a in ipairs(accessories) do
+                    if a.IsLayered then
+                        order=order+1 a.Order=order
+                        for _,ch in ipairs(children) do if matchingChild(ch,accessoryKey(a)) then ch.Properties.Order=order end end
+                    end
+                end
+            end
+            merged.Accessories,merged.Children=accessories,children
+            local desc=restoreDescription(merged)
+            local ok,result=pcall(capture,desc,left.Username,left.UserId,Enum.HumanoidRigType[left.RigType])
+            desc:Destroy()
+            assert(ok,result)
+            result.AnimationIds=merged.AnimationIds
+            log("INFO","COMPARE","Selected changes merged",count)
+            return result
         end
         local function previewModal(titleText,left,right,mode)
             if not right then
@@ -2890,6 +3100,9 @@ do
             -- Preserve semantic Before/After even when the panes are swapped.
             local before,after=copySnapshot(left),copySnapshot(right)
             local selectedTab="Visual"
+            local choices=transferChoices(before,after)
+            local selected={}
+            local reportCache,reportBusy
             local swapped,changesOnly,animate=false,false,not settings.safeMode
             local controls={angles={0,0},zoom=1,sync=true,fits={}}
             local draw
@@ -2920,22 +3133,54 @@ do
                 controls.fits={}
                 local rows,added,removed,common,animChanges,bodyChanges=diffData(before,after)
                 local tabsFrame=create("Frame",{BackgroundTransparency=1,Size=UDim2.new(1,0,0,32),ZIndex=24},holder)
-                for i,name in ipairs({"Visual","Assets","Animations"}) do
-                    action(tabsFrame,name,(i-1)/3,0,1/3,30,function() selectedTab=name draw() end,selectedTab==name)
+                for i,name in ipairs({"Visual","Assets","Animations","Transfer"}) do
+                    action(tabsFrame,name,(i-1)/4,0,1/4,30,function() selectedTab=name draw() end,selectedTab==name)
                 end
-                local content=create("Frame",{Position=UDim2.fromOffset(0,38),Size=UDim2.new(1,0,1,-126),
+                local content=create("Frame",{Position=UDim2.fromOffset(0,38),Size=UDim2.new(1,0,1,-154),
                     BackgroundTransparency=1,ZIndex=24},holder)
-                local footer=create("Frame",{Position=UDim2.new(0,0,1,-84),Size=UDim2.new(1,0,0,84),
+                local footer=create("Frame",{Position=UDim2.new(0,0,1,-112),Size=UDim2.new(1,0,0,112),
                     BackgroundTransparency=1,ZIndex=24},holder)
                 label(footer,"+"..added.." added  |  -"..removed.." removed  |  "..common.." common  |  "..animChanges.." anim  |  "..bodyChanges.." body",
                     UDim2.new(),UDim2.new(1,0,0,26),palette().muted,12)
                 local bottom=create("Frame",{Position=UDim2.fromOffset(0,29),Size=UDim2.new(1,0,0,25),BackgroundTransparency=1,ZIndex=24},footer)
-                action(bottom,"Copy diff",0,0,.5,25,function() clipText("Avatar comparison",diffText(before,after)) end)
-                action(bottom,"Apply After",.5,0,.5,25,guard(function()
+                local function exportReport(kind)
+                    if reportBusy then setStatus("Another report is being prepared.") return end
+                    reportBusy=true
+                    setStatus("Resolving asset names...")
+                    task.spawn(function()
+                        local ok,result=pcall(function()
+                            if kind=="Before" then return avatarReport(before) end
+                            if kind=="After" then return avatarReport(after) end
+                            reportCache=reportCache or makeDiffReport(before,after)
+                            return kind=="JSON" and HttpService:JSONEncode(reportCache) or diffText(reportCache)
+                        end)
+                        reportBusy=false
+                        if state.stopped then return end
+                        if not ok then setStatus("Report error: "..tostring(result),true) return end
+                        if kind=="JSON" and type(writefile)=="function" then
+                            local path="sscr_diff_"..os.time()..".json"
+                            local saved=pcall(writefile,path,result)
+                            if saved then setStatus("Saved: "..path) end
+                        end
+                        clipText(kind.." comparison",result)
+                    end)
+                end
+                action(bottom,"Copy Before",0,0,1/3,25,function() exportReport("Before") end)
+                action(bottom,"Copy After",1/3,0,1/3,25,function() exportReport("After") end)
+                action(bottom,"Copy Diff",2/3,0,1/3,25,function() exportReport("Diff") end)
+                local actions2=create("Frame",{Position=UDim2.fromOffset(0,57),Size=UDim2.new(1,0,0,25),BackgroundTransparency=1,ZIndex=24},footer)
+                action(actions2,"Export Diff JSON",0,0,.34,25,function() exportReport("JSON") end)
+                action(actions2,"Apply selected",.34,0,.33,25,guard(function()
+                    local result=mergeSelected(before,after,choices,selected)
+                    setDraft(result,true)
+                    closeModal()
+                    task.spawn(loadAvatar,copySnapshot(result))
+                end),true)
+                action(actions2,"Apply After",.67,0,.33,25,guard(function()
                     setDraft(after,false) closeModal() task.spawn(loadAvatar,copySnapshot(after))
                 end),true)
-                local note=label(footer,"Rig: "..before.RigType.." > "..after.RigType.."   |   Before = original / After = target",
-                    UDim2.fromOffset(0,57),UDim2.new(1,0,0,25),palette().muted,11)
+                local note=label(footer,"Rig: "..before.RigType.." > "..after.RigType.." | Transfer uses Before as base",
+                    UDim2.fromOffset(0,85),UDim2.new(1,0,0,25),palette().muted,11)
                 if selectedTab=="Visual" then
                     local toolsBar=create("Frame",{Size=UDim2.new(1,0,0,30),BackgroundTransparency=1,ZIndex=24},content)
                     action(toolsBar,"Swap",0,0,1/6,28,function()
@@ -2967,10 +3212,10 @@ do
                         corner(pane)
                         label(pane,(isBefore and "BEFORE" or "AFTER").."  @"..snap.Username,UDim2.fromOffset(3,0),
                             UDim2.new(1,-6,0,26),isBefore and palette().muted or palette().accent,13)
-                        local info=label(pane,snap.RigType.." | "..#entries(snap).." assets\nIdle ID: "..animationValue(snap,"idle"),
+                        local info=label(pane,snap.RigType.." | "..#appearanceEntries(snap).." assets\nIdle: "..animationValue(snap,"idle"),
                             UDim2.new(0,3,1,-44),UDim2.new(1,-6,0,44),palette().text,11)
                         local vp=extraView(pane,UDim2.fromOffset(4,27),UDim2.new(1,-8,1,-73),snap,animate and "idle" or nil,epoch,controls,i,function(id)
-                            if info.Parent then info.Text=snap.RigType.." | "..#entries(snap).." assets\nPlaying Idle: "..id end
+                            if info.Parent then info.Text=snap.RigType.." | "..#appearanceEntries(snap).." assets\nPlaying Idle: "..id end
                         end)
                         vp.InputBegan:Connect(function(e)
                             if e.UserInputType==Enum.UserInputType.MouseButton1 or e.UserInputType==Enum.UserInputType.Touch then
@@ -2991,9 +3236,18 @@ do
                     note.Text="Drag an avatar to rotate | Zoom affects both | Apply After keeps the target"
                 else
                     local top=create("Frame",{Size=UDim2.new(1,0,0,30),BackgroundTransparency=1,ZIndex=24},content)
-                    action(top,changesOnly and "Differences only: ON" or "Differences only: OFF",0,0,1,28,function()
-                        changesOnly=not changesOnly draw()
-                    end,changesOnly)
+                    if selectedTab=="Transfer" then
+                        action(top,"Select all",0,0,.5,28,function()
+                            for _,c in ipairs(choices) do if not c.incompatible then selected[c.key]=true end end
+                            draw()
+                        end)
+                        action(top,"Clear selection",.5,0,.5,28,function() table.clear(selected) draw() end)
+                        note.Text="Choose changes, then Apply selected. Before remains the base."
+                    else
+                        action(top,changesOnly and "Differences only: ON" or "Differences only: OFF",0,0,1,28,function()
+                            changesOnly=not changesOnly draw()
+                        end,changesOnly)
+                    end
                     local sc=scroll(content,UDim2.fromOffset(0,34),UDim2.new(1,0,1,-34))
                     sc.ZIndex=24
                     local count=0
@@ -3011,33 +3265,68 @@ do
                         return r
                     end
                     if selectedTab=="Assets" then
-                        for _,data in ipairs(rows) do
-                            if not changesOnly or data.status~="Common" then
-                                local e=data.e
-                                local color=data.status=="After only" and Color3.fromRGB(83,190,144)
-                                    or data.status=="Before only" and Color3.fromRGB(239,139,145) or palette().muted
-                                local b=comparisonRow("        "..data.status.." | "..e.kind.." | "..(metadata[e.id] or tostring(e.id)),
-                                    color,function() clipText("Asset ID",tostring(e.id)) end,e)
-                                task.spawn(function()
-                                    local name=assetName(e.id)
-                                    if epoch==extraEpoch and b.Parent then b.Text="        "..data.status.." | "..e.kind.." | "..name.." ("..e.id..")" end
-                                end)
+                        for _,group in ipairs(compareCategories) do
+                            comparisonRow(group,palette().accent)
+                            for _,data in ipairs(rows) do
+                                if data.e.group==group and (not changesOnly or data.status~="Common") then
+                                    local e=data.e
+                                    local color=data.status=="After only" and Color3.fromRGB(83,190,144)
+                                        or data.status=="Before only" and Color3.fromRGB(239,139,145) or palette().muted
+                                    local b=comparisonRow("        "..data.status.." | "..e.kind.." | "..(metadata[e.id] or tostring(e.id)),
+                                        color,function() clipText("Asset ID",tostring(e.id)) end,e)
+                                    task.spawn(function()
+                                        local name=assetName(e.id)
+                                        if epoch==extraEpoch and b.Parent then b.Text="        "..data.status.." | "..e.kind.." | "..name.." ("..e.id..")" end
+                                    end)
+                                end
+                            end
+                        end
+                    elseif selectedTab=="Transfer" then
+                        local picked=0
+                        for _,c in ipairs(choices) do if selected[c.key] and not c.incompatible then picked=picked+1 end end
+                        comparisonRow(picked.." selected | Transfer from After to Before",palette().accent)
+                        for _,group in ipairs({"Accessories","Clothing","Body parts","Animations","Proportions"}) do
+                            comparisonRow(group,palette().accent)
+                            for _,c in ipairs(choices) do
+                                if c.group==group then
+                                    local textValue=c.label
+                                    local b
+                                    local function refresh()
+                                        b.Text=(c.incompatible and "[Incompatible] " or selected[c.key] and "[X] " or "[ ] ")..textValue
+                                        b.TextColor3=c.incompatible and palette().muted or selected[c.key] and palette().accent or palette().text
+                                    end
+                                    b=comparisonRow("",palette().text,function()
+                                        if c.incompatible then return end
+                                        selected[c.key]=not selected[c.key] or nil
+                                        refresh()
+                                        local n=0 for _,v in pairs(selected) do if v then n=n+1 end end
+                                        note.Text=n.." selected | Apply selected keeps Before as base"
+                                    end,c.accessory)
+                                    refresh()
+                                    if c.accessory then
+                                        task.spawn(function()
+                                            local name=assetName(c.accessory.id)
+                                            if epoch==extraEpoch and b.Parent then textValue=c.label.." | "..name refresh() end
+                                        end)
+                                    end
+                                end
                             end
                         end
                     else
-                        comparisonRow("Animation: Before ID > After ID",palette().muted)
+                        comparisonRow("Animation: catalog item / playable clip",palette().muted)
                         for _,m in ipairs(comparisonModes) do
-                            local x,y=animationValue(before,m),animationValue(after,m)
-                            if not changesOnly or x~=y then
-                                comparisonRow(m.." | "..x.." > "..y,x~=y and palette().accent or palette().muted,
-                                    function() clipText(m.." comparison",x.." -> "..y) end)
+                            local x,y=animationRecord(before,m),animationRecord(after,m)
+                            local changed=not sameAnimation(x,y)
+                            if not changesOnly or changed then
+                                comparisonRow(m.."\nBefore "..animationLine(x).."\nAfter "..animationLine(y),changed and palette().accent or palette().muted,
+                                    function() clipText(m.." comparison",animationLine(x).." -> "..animationLine(y)) end).Size=UDim2.new(1,-6,0,66)
                             end
                         end
                         comparisonRow("Body proportions",palette().muted)
                         for _,k in ipairs(scaleKeys) do
-                            local x,y=before.Properties[k],after.Properties[k]
+                            local x,y=rounded(before.Properties[k]),rounded(after.Properties[k])
                             if not changesOnly or x~=y then
-                                comparisonRow(k.." | "..tostring(x).." > "..tostring(y),x~=y and palette().accent or palette().muted)
+                                comparisonRow(k.." | "..scaleText(x).." > "..scaleText(y),x~=y and palette().accent or palette().muted)
                             end
                         end
                     end
