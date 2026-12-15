@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.11"
+local VERSION = "0.0.0.0.12"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -2293,6 +2293,82 @@ do
                 end) then previewDraft() end
             end))
         end
+        -- Numeric fields retain their last valid value and accept French decimals.
+        local function numberValue(text)
+            local n=tonumber((tostring(text):gsub(",", ".")):match("^%s*(.-)%s*$"))
+            if n and n==n and math.abs(n)<math.huge then return n end
+        end
+        local function scaleControl(key,initial,low,high)
+            local p=palette()
+            local holder=create("Frame",{Size=UDim2.new(1,-8,0,66),
+                BackgroundTransparency=1,ZIndex=23},list)
+            local label=paint(create("TextLabel",{Position=UDim2.fromOffset(4,0),
+                Size=UDim2.new(1,-100,0,28),BackgroundTransparency=1,
+                Text=key.." ("..low.." - "..high..")",TextXAlignment=Enum.TextXAlignment.Left,
+                Font=Enum.Font.Gotham,TextSize=12,ZIndex=24},holder),"text")
+            local box=field(holder,"Value","")
+            box.Position=UDim2.new(1,-86,0,0)
+            box.Size=UDim2.fromOffset(82,28)
+            box.ZIndex=24
+            local bar=paint(create("Frame",{Position=UDim2.fromOffset(8,42),
+                Size=UDim2.new(1,-16,0,12),BorderSizePixel=0,Active=true,ZIndex=24},holder),"control")
+            corner(bar)
+            local fillBar=paint(create("Frame",{Size=UDim2.fromScale(0,1),
+                BorderSizePixel=0,ZIndex=25},bar),"accent")
+            corner(fillBar)
+            local thumb=paint(create("Frame",{AnchorPoint=Vector2.new(.5,.5),
+                Position=UDim2.fromScale(0,.5),Size=UDim2.fromOffset(16,16),
+                BorderSizePixel=0,ZIndex=26},bar),"accent")
+            corner(thumb)
+            local value=math.clamp(numberValue(initial) or low,low,high)
+            local function setValue(n)
+                value=math.clamp(math.floor(n*100+.5)/100,low,high)
+                box.Text=string.format("%.2f",value)
+                local ratio=(value-low)/(high-low)
+                fillBar.Size=UDim2.fromScale(ratio,1)
+                thumb.Position=UDim2.fromScale(ratio,.5)
+            end
+            local function commitText()
+                local parsed=numberValue(box.Text)
+                if parsed then
+                    if parsed<low or parsed>high then
+                        log("INFO","EDITOR","Scale clamped",key,parsed,math.clamp(parsed,low,high))
+                    end
+                    setValue(parsed)
+                else
+                    log("INFO","EDITOR","Invalid or empty scale retained",key,value)
+                    setValue(value)
+                end
+                return value
+            end
+            box.FocusLost:Connect(commitText)
+            local changed,ended
+            local function stopDrag()
+                if changed then changed:Disconnect() changed=nil end
+                if ended then ended:Disconnect() ended=nil end
+            end
+            local function fromX(x)
+                if bar.AbsoluteSize.X>0 then
+                    setValue(low+(high-low)*math.clamp((x-bar.AbsolutePosition.X)/bar.AbsoluteSize.X,0,1))
+                end
+            end
+            bar.InputBegan:Connect(function(e)
+                if e.UserInputType~=Enum.UserInputType.MouseButton1 and e.UserInputType~=Enum.UserInputType.Touch then return end
+                stopDrag()
+                fromX(e.Position.X)
+                changed=UserInputService.InputChanged:Connect(function(nextInput)
+                    if nextInput==e or (e.UserInputType==Enum.UserInputType.MouseButton1 and nextInput.UserInputType==Enum.UserInputType.MouseMovement) then
+                        fromX(nextInput.Position.X)
+                    end
+                end)
+                ended=UserInputService.InputEnded:Connect(function(nextInput)
+                    if nextInput==e or (e.UserInputType==Enum.UserInputType.MouseButton1 and nextInput.UserInputType==Enum.UserInputType.MouseButton1) then stopDrag() end
+                end)
+            end)
+            holder.Destroying:Connect(stopDrag)
+            setValue(value)
+            return {get=commitText,set=setValue}
+        end
         local function propertiesEditor(body)
             local snap=draft()
             if body and snap.RigType~="R15" then setStatus("Body scales require R15.",true) return end
@@ -2300,32 +2376,61 @@ do
             local keys=body and {"HeightScale","WidthScale","DepthScale","HeadScale","BodyTypeScale","ProportionScale"} or {"Shirt","Pants","GraphicTShirt"}
             local fields={}
             for _,k in ipairs(keys) do
-                rowButton(k,function() end)
-                fields[k]=field(list,k,snap.Properties[k] or (body and 1 or 0))
+                if body then
+                    local unit=k=="BodyTypeScale" or k=="ProportionScale"
+                    fields[k]=scaleControl(k,snap.Properties[k] or (unit and 0 or 1),unit and 0 or .5,unit and 1 or 2)
+                else
+                    rowButton(k,function() end)
+                    fields[k]=field(list,k,snap.Properties[k] or 0)
+                end
+            end
+            if body then
+                rowButton("Reset proportions",function()
+                    for k,f in pairs(fields) do f.set((k=="BodyTypeScale" or k=="ProportionScale") and 0 or 1) end
+                end)
             end
             rowButton(body and "Save proportions" or "Save clothing (0 = remove)",guard(function()
+                local values={}
+                for k,f in pairs(fields) do
+                    local n=body and f.get() or numberValue(f.Text)
+                    if not n or (not body and (n<0 or n%1~=0)) then
+                        setStatus("Enter a valid asset ID for "..k..".",true)
+                        return
+                    end
+                    values[k]=n
+                end
                 if edit(function(desc)
-                    for k,f in pairs(fields) do
-                        local n=tonumber(f.Text)
-                        if body then
-                            local unit=k=="BodyTypeScale" or k=="ProportionScale"
-                            assert(n and n>=(unit and 0 or .5) and n<=(unit and 1 or 2),"Invalid "..k)
-                        else assert(n and n>=0 and n%1==0,"Invalid "..k) end
+                    for k,n in pairs(values) do
                         desc[k]=n
+                        log("INFO","EDITOR","Property",k,n)
                     end
                 end) then previewDraft() end
             end))
+            recolor()
         end
         local function presetsUI()
             openModal("Outfit presets",false)
-            local name=field(list,"Preset name","")
+            local name=field(list,"Preset name (optional)","")
             rowButton("Save current draft",guard(function()
+                local snapshot=draft()
                 local titleText=name.Text:match("^%s*(.-)%s*$")
-                assert(#titleText>0 and #titleText<=60,"Enter a preset name (1-60)")
+                if titleText=="" then
+                    local used={}
+                    for _,p in ipairs(presets) do used[p.name]=true end
+                    local index=1
+                    local base=snapshot.Username:sub(1,40)
+                    repeat
+                        titleText=base.." - Outfit "..index
+                        index=index+1
+                    until not used[titleText]
+                end
+                if #titleText>60 then setStatus("Preset name must be at most 60 bytes.",true) return end
                 for i=#presets,1,-1 do if presets[i].name==titleText then table.remove(presets,i) end end
-                table.insert(presets,1,{name=titleText,snapshot=copySnapshot(draft())})
+                table.insert(presets,1,{name=titleText,snapshot=copySnapshot(snapshot)})
+                log("INFO","PRESET","Saved",titleText)
                 while #presets>30 do table.remove(presets) end
                 persist() presetsUI()
+                setStatus("Preset saved: "..titleText)
             end))
             for i,p in ipairs(presets) do
                 rowButton(p.name.." | @"..tostring(p.snapshot.Username),guard(function()
