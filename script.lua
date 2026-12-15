@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.4"
+local VERSION = "0.0.0.0.5"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -856,9 +856,17 @@ local function longQuote(text)
     return "[" .. equals .. "[\n" .. text .. "]" .. equals .. "]"
 end
 
+local function inspectedSnapshot()
+    local query = input.Text:match("^%s*(.-)%s*$"):gsub("^@", ""):lower()
+    for _, snap in ipairs({state.previewSnapshot or false, state.selectedSnapshot or false}) do
+        if snap and (query == snap.Username:lower() or query == tostring(snap.UserId)) then return snap end
+    end
+    return nil
+end
+
 local function exportScript()
-    local snapshot = state.selectedSnapshot
-    if not snapshot then setStatus("Apply an avatar before exporting.", true) return end
+    local snapshot = inspectedSnapshot()
+    if not snapshot then setStatus("Search or apply an avatar before exporting.", true) return end
     local json = HttpService:JSONEncode(snapshot)
     return "local SNAPSHOT_JSON = " .. longQuote(json)
         .. "\nlocal SOURCE = " .. longQuote(ENGINE_SOURCE)
@@ -947,7 +955,7 @@ local function favoriteIndex(userId)
     end
 end
 local function updateFavoriteButton()
-    local snapshot = state.selectedSnapshot
+    local snapshot = inspectedSnapshot()
     favoriteButton.Text = snapshot and favoriteIndex(snapshot.UserId) and "Favorite -" or "Favorite +"
 end
 state.recordHistory = function(snapshot)
@@ -960,8 +968,8 @@ state.recordHistory = function(snapshot)
     updateFavoriteButton()
 end
 connect(favoriteButton.Activated, function()
-    local snapshot = state.selectedSnapshot
-    if not snapshot then setStatus("Apply an avatar first.", true) return end
+    local snapshot = inspectedSnapshot()
+    if not snapshot then setStatus("Search or apply an avatar first.", true) return end
     local i = favoriteIndex(snapshot.UserId)
     if i then table.remove(library.favorites, i)
     else
@@ -1017,11 +1025,14 @@ local camera = create("Camera", {FieldOfView = 35}, viewport)
 viewport.CurrentCamera = camera
 local previewEpoch, yaw, autoRotate = 0, 0, true
 local focus, distance, previewDrag, lastX, previewConnection
+local previewBounds, previewZoom = nil, 1
 local function clearPreview()
     previewEpoch = previewEpoch + 1
     if previewConnection then previewConnection:Disconnect() previewConnection = nil end
     world:ClearAllChildren()
     focus, distance, previewDrag = nil, nil, nil
+    previewBounds, previewZoom = nil, 1
+    state.previewSnapshot = nil
 end
 state.clearPreview = clearPreview
 local function updateCamera()
@@ -1029,6 +1040,18 @@ local function updateCamera()
     camera.CFrame = CFrame.lookAt(focus + Vector3.new(math.sin(yaw) * distance, distance * 0.12,
         math.cos(yaw) * distance), focus)
 end
+local function fitPreviewCamera()
+    if not previewBounds then return end
+    local vp = viewport.AbsoluteSize
+    if vp.X < 2 or vp.Y < 2 then return end
+    local aspect = vp.X / vp.Y
+    local vertical = math.rad(camera.FieldOfView / 2)
+    local horizontal = math.atan(math.tan(vertical) * aspect)
+    local radius = previewBounds.Magnitude / 2
+    distance = math.max(0.5, radius / math.sin(math.min(vertical, horizontal)) * 1.10) * previewZoom
+    updateCamera()
+end
+connect(viewport:GetPropertyChangedSignal("AbsoluteSize"), fitPreviewCamera)
 local function closeModal()
     if not state.openEmbeddedPreview then clearPreview() end
     modal.Visible = false
@@ -1131,20 +1154,22 @@ local function requestPreview()
     if state.openEmbeddedPreview then state.openEmbeddedPreview() else openModal("3D preview - loading...", true) end
     hint.Text = "Loading avatar..."
     local epoch = previewEpoch
+    local compareOriginal = state.compareOriginal
     task.spawn(function()
         local desc, model
         local ok, err = pcall(function()
             local snapshot = state.selectedSnapshot
             local rig
-            local name
-            if state.compareOriginal then
+            local name, userId
+            if compareOriginal then
                 local h = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
                 assert(h, "Original character unavailable")
                 desc, rig, name = h:GetAppliedDescription(), h.RigType, player.Name .. " (original)"
             elseif snapshot and (query:lower() == snapshot.Username:lower() or query == tostring(snapshot.UserId)) then
                 desc, rig, name = restoreDescription(snapshot), Enum.HumanoidRigType[snapshot.RigType], snapshot.Username
+                userId = snapshot.UserId
             else
-                local userId = query:match("^%d+$") and tonumber(query) or Players:GetUserIdFromNameAsync(query)
+                userId = query:match("^%d+$") and tonumber(query) or Players:GetUserIdFromNameAsync(query)
                 assert(userId and userId > 0, "Invalid UserId")
                 name = Players:GetNameFromUserIdAsync(userId)
                 desc = Players:GetHumanoidDescriptionFromUserIdAsync(userId)
@@ -1159,20 +1184,54 @@ local function requestPreview()
                 if item:IsA("BaseScript") then item:Destroy()
                 elseif item:IsA("BasePart") then
                     item.CanCollide, item.CanTouch, item.CanQuery = false, false, false
+                    item.LocalTransparencyModifier = 0
                     item.Anchored = true
+                elseif item:IsA("Decal") then
+                    pcall(function() item.LocalTransparencyModifier = 0 end)
                 end
             end
             model:PivotTo(CFrame.new())
             model.Parent = world
-            local cf, size = model:GetBoundingBox()
-            focus = cf.Position
-            local vp = viewport.AbsoluteSize
-            local aspect = math.max(0.4, vp.X / math.max(1, vp.Y))
-            local half = math.rad(camera.FieldOfView / 2)
-            distance = math.max(size.Y / 2 / math.tan(half), size.X / 2 / (math.tan(half) * aspect), size.Z / 2) * 1.35 + size.Z / 2
-            distance = math.max(3, distance)
-            yaw = math.pi
-            updateCamera()
+            viewport.CurrentCamera = camera
+            camera.FieldOfView = 35
+            -- Frame the actual body, not giant or displaced accessories.
+            local rootPart = model:FindFirstChild("HumanoidRootPart")
+            local headPart = model:FindFirstChild("Head")
+            local origin = rootPart and rootPart.Position or headPart and headPart.Position or Vector3.zero
+            local minPoint, maxPoint = nil, nil
+            local bodyCount = 0
+            for _, part in ipairs(model:GetChildren()) do
+                if part:IsA("BasePart") and part ~= rootPart and part.Transparency < 1
+                    and (part.Position-origin).Magnitude < 40 then
+                    local cf, h = part.CFrame, part.Size*0.5
+                    local r,u,l = cf.RightVector,cf.UpVector,cf.LookVector
+                    local extent = Vector3.new(math.abs(r.X)*h.X+math.abs(u.X)*h.Y+math.abs(l.X)*h.Z,
+                        math.abs(r.Y)*h.X+math.abs(u.Y)*h.Y+math.abs(l.Y)*h.Z,
+                        math.abs(r.Z)*h.X+math.abs(u.Z)*h.Y+math.abs(l.Z)*h.Z)
+                    local low,high=part.Position-extent,part.Position+extent
+                    minPoint=minPoint and Vector3.new(math.min(minPoint.X,low.X),math.min(minPoint.Y,low.Y),math.min(minPoint.Z,low.Z)) or low
+                    maxPoint=maxPoint and Vector3.new(math.max(maxPoint.X,high.X),math.max(maxPoint.Y,high.Y),math.max(maxPoint.Z,high.Z)) or high
+                    bodyCount=bodyCount+1
+                end
+            end
+            local fullCF,fullSize=model:GetBoundingBox()
+            if minPoint and maxPoint then
+                focus=(minPoint+maxPoint)*0.5
+                previewBounds=maxPoint-minPoint
+            else
+                focus=origin
+                previewBounds=Vector3.new(4,6,3)
+            end
+            previewZoom=1
+            yaw=math.pi
+            fitPreviewCamera()
+            log("INFO","PREVIEW","@"..name,"bodyParts="..bodyCount,"body="..vec(previewBounds),
+                "full="..vec(fullSize),"focus="..vec(focus),"fullCenter="..vec(fullCF.Position),
+                "distance="..tostring(distance),"viewport="..tostring(viewport.AbsoluteSize))
+            if not compareOriginal and userId then
+                state.previewSnapshot=capture(desc,name,userId,rig)
+                updateFavoriteButton()
+            end
             if not state.openEmbeddedPreview then modalTitle.Text = "3D preview @" .. name end
             hint.Text = "Drag to rotate"
             if state.onPreview then state.onPreview(name, rig, desc) end
@@ -1412,8 +1471,8 @@ do
     local zoomIn=btn(controls,"+",UDim2.new(.2,0,0,0),UDim2.new(.2,-3,1,0))
     local turn=btn(controls,"180",UDim2.new(.4,0,0,0),UDim2.new(.2,-3,1,0))
     local compare=btn(controls,"Before",UDim2.new(.6,0,0,0),UDim2.new(.4,0,1,0))
-    connect(zoomOut.Activated,function() if distance then distance=math.min(100,distance*1.15) updateCamera() end end)
-    connect(zoomIn.Activated,function() if distance then distance=math.max(1,distance/1.15) updateCamera() end end)
+    connect(zoomOut.Activated,function() previewZoom=math.min(4,previewZoom*1.15) fitPreviewCamera() end)
+    connect(zoomIn.Activated,function() previewZoom=math.max(.25,previewZoom/1.15) fitPreviewCamera() end)
     connect(turn.Activated,function() yaw=yaw+math.pi updateCamera() end)
     connect(compare.Activated,function()
         state.compareOriginal=not state.compareOriginal
@@ -1436,16 +1495,16 @@ do
     place(idsButton,2/3,-58,1/3)
     place(animationButton,0,-22,.5)
     place(favoriteButton,.5,-22,.5)
-    animationButton.Size=UDim2.new(.5,-4,0,24)
-    favoriteButton.Size=UDim2.new(.5,-4,0,24)
+    animationButton.Size=UDim2.new(.5,-4,0,20)
+    favoriteButton.Size=UDim2.new(.5,-4,0,20)
     previewButton.Visible=false
     historyButton.Visible=false
     favoritesButton.Visible=false
     local assets=btn(a,"Assets",UDim2.new(1,-70,1,-144),UDim2.fromOffset(70,24))
     details.Size=UDim2.new(1,-76,0,24)
     connect(assets.Activated,function()
-        local snap=state.selectedSnapshot
-        if not snap then setStatus(tr("Apply an avatar first.","Applique un avatar."),true) return end
+        local snap=inspectedSnapshot()
+        if not snap then setStatus(tr("Search an avatar first.","Recherche un avatar."),true) return end
         openModal(tr("Accessories","Accessoires"),false)
         for _,entry in ipairs(unpackValue(snap.Accessories)) do
             local id=entry.AssetId
@@ -1707,8 +1766,9 @@ connect(restoreButton.Activated, function()
 end)
 connect(close.Activated, function() state:Stop() end)
 connect(idsButton.Activated, function()
-    if not state.selectedSnapshot then setStatus("Apply an avatar first.", true) return end
-    showText("Avatar IDs", idReport(state.selectedSnapshot))
+    local snapshot = inspectedSnapshot()
+    if not snapshot then setStatus("Search or apply an avatar first.", true) return end
+    showText("Avatar IDs", idReport(snapshot))
 end)
 connect(copyButton.Activated, function()
     local scriptText = exportScript()
@@ -1730,7 +1790,8 @@ connect(saveButton.Activated, function()
         return
     end
     state.exportCount = state.exportCount + 1
-    local s = state.selectedSnapshot
+    local s = inspectedSnapshot()
+    if not s then return end
     local name = "Avatar_" .. s.Username:gsub("[^%w_]", "_") .. "_" .. tostring(s.UserId)
         .. "_" .. tostring(os.time()) .. "_" .. tostring(state.exportCount) .. ".lua"
     local path = name
