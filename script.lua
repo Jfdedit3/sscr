@@ -7,7 +7,7 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
-local VERSION = "0.0.0.0.15"
+local VERSION = "0.0.0.0.16"
 local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
 local startedAt = os.clock()
 local logBuffer = {}
@@ -1562,6 +1562,7 @@ local function playViewportAnimation(model,rig,mode,assetId,alive,report,onTrack
             local source=entry.source or "avatar"
             if candidate==fallback then source="standard" end
             report("Loading "..mode.." | "..candidate.." ("..source..")",false)
+            log("INFO","PREVIEW_ANIM","Trying",mode,candidate,"source="..source)
             local anim=Instance.new("Animation")
             anim.Name="SSCRViewport_"..mode
             anim.AnimationId="rbxassetid://"..candidate
@@ -1574,8 +1575,17 @@ local function playViewportAnimation(model,rig,mode,assetId,alive,report,onTrack
                 track:Play(.12,1,1)
             end)
             if loaded then
-                local deadline=os.clock()+5
-                while alive() and track.Length<=0 and os.clock()<deadline do task.wait(.1) end
+                local provider=game:GetService("ContentProvider")
+                local deadline=os.clock()+4
+                local failure
+                while alive() and track.Length<=0 and os.clock()<deadline do
+                    local statusOk,status=pcall(function() return provider:GetAssetFetchStatus(anim.AnimationId) end)
+                    if statusOk and (status.Name=="Failure" or status.Name=="TimedOut") then
+                        failure=status.Name
+                        break
+                    end
+                    task.wait(.08)
+                end
                 if alive() and track.Length>0 then
                     local start=track.TimePosition
                     task.wait(.15)
@@ -1587,7 +1597,7 @@ local function playViewportAnimation(model,rig,mode,assetId,alive,report,onTrack
                         return
                     end
                     err="Track did not advance"
-                else err="Asset not loaded or preview closed" end
+                else err=failure or "Asset not loaded or preview closed" end
             end
             if track then pcall(function() track:Stop(0) track:Destroy() end) end
             anim:Destroy()
@@ -1604,7 +1614,7 @@ end
 
 -- Resolve only from the displayed avatar's description and its generated rig.
 -- Never use LocalPlayer.Character.Animate or the applied clone for an After preview.
-local function resolvePreviewIdle(model,desc,rig,snapshot,owner)
+local function resolvePreviewClips(model,desc,rig,snapshot,owner,mode)
     local candidates,seen={},{}
     local function add(value,source)
         local id=tonumber(tostring(value or ""):match("%d+"))
@@ -1613,12 +1623,13 @@ local function resolvePreviewIdle(model,desc,rig,snapshot,owner)
             table.insert(candidates,{id=id,source=source})
         end
     end
-    add(desc.IdleAnimation,"profile")
+    -- The description can contain an animation catalog item rather than
+    -- a directly playable clip. Prefer clips already resolved by Roblox.
     if snapshot and snapshot.AnimationIds then
-        add(snapshot.AnimationIds.idle,"saved outfit")
+        add(snapshot.AnimationIds[mode],"saved outfit")
     end
     local animate=model:FindFirstChild("Animate")
-    local folder=animate and animate:FindFirstChild("idle")
+    local folder=animate and animate:FindFirstChild(mode)
     if folder then
         local animations={}
         for _,obj in ipairs(folder:GetDescendants()) do
@@ -1634,11 +1645,14 @@ local function resolvePreviewIdle(model,desc,rig,snapshot,owner)
         end)
         for _,anim in ipairs(animations) do add(anim.AnimationId,"generated rig") end
     end
-    local fallback=defaults[rig.Name] and defaults[rig.Name].idle
+    local property=animationProperties[mode]
+    local profileId=property and desc[property] or 0
+    add(profileId,"profile")
+    local fallback=defaults[rig.Name] and defaults[rig.Name][mode]
     add(fallback,"standard")
     local ids={}
     for _,entry in ipairs(candidates) do table.insert(ids,tostring(entry.id)..":"..entry.source) end
-    log("INFO","PREVIEW_IDLE","Avatar @"..owner,"description="..tostring(desc.IdleAnimation),"candidates="..table.concat(ids,","))
+    log("INFO",mode=="idle" and "PREVIEW_IDLE" or "PREVIEW_ANIM","Avatar @"..owner,"mode="..mode,"description="..tostring(profileId),"candidates="..table.concat(ids,","))
     return candidates
 end
 
@@ -1696,9 +1710,19 @@ local function requestPreview(forceSearch)
             safeDescription(desc)
             model = Players:CreateHumanoidModelFromDescriptionAsync(desc, rig)
             if state.stopped or epoch ~= previewEpoch then return end
-            local idleCandidates=resolvePreviewIdle(model,desc,rig,snapshot,name)
+            local idleCandidates=resolvePreviewClips(model,desc,rig,snapshot,name,"idle")
             if captured then
-                captured.AnimationIds=snapshot and snapshot.AnimationIds and copySnapshot(snapshot.AnimationIds) or nil
+                captured.AnimationIds=snapshot and snapshot.AnimationIds and copySnapshot(snapshot.AnimationIds) or {}
+                -- Cache actual generated clips before AssemblePreview removes Animate.
+                for mode in pairs(defaults[rig.Name]) do
+                    local clips=mode=="idle" and idleCandidates or resolvePreviewClips(model,desc,rig,snapshot,name,mode)
+                    for _,entry in ipairs(clips) do
+                        if entry.source=="saved outfit" or entry.source=="generated rig" then
+                            captured.AnimationIds[mode]="rbxassetid://"..entry.id
+                            break
+                        end
+                    end
+                end
                 state.previewSnapshot=captured
                 updateFavoriteButton()
             end
@@ -2734,6 +2758,7 @@ do
                     desc=restoreDescription(snap) safeDescription(desc)
                     model=Players:CreateHumanoidModelFromDescriptionAsync(desc,Enum.HumanoidRigType[snap.RigType])
                     if epoch~=extraEpoch or state.stopped then return end
+                    local clips=mode and resolvePreviewClips(model,desc,Enum.HumanoidRigType[snap.RigType],snap,snap.Username,mode)
                     local assembled,reason=assemblePreview(model) assert(assembled,reason)
                     model.Parent=w
                     local root=model:FindFirstChild("HumanoidRootPart")
@@ -2761,12 +2786,10 @@ do
                     fit()
                     vp:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
                     if mode then
-                        local property=animationProperties[mode]
-                        local id=snap.AnimationIds and snap.AnimationIds[mode] or (property and desc[property])
                         local badge=create("TextLabel",{Position=UDim2.new(0,3,1,-32),Size=UDim2.new(1,-6,0,29),
                             BackgroundColor3=palette().panel,BackgroundTransparency=.15,
                             TextColor3=palette().text,TextSize=12,TextWrapped=true,ZIndex=26},vp)
-                        playViewportAnimation(model,Enum.HumanoidRigType[snap.RigType],mode,id,function()
+                        playViewportAnimation(model,Enum.HumanoidRigType[snap.RigType],mode,clips,function()
                             return not state.stopped and epoch==extraEpoch and model.Parent==w and vp.Parent~=nil
                         end,function(status,playing)
                             if epoch==extraEpoch and badge.Parent then
