@@ -7,6 +7,25 @@ local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 local env = getgenv and getgenv() or _G
 local key = "LocalAvatarDisguise"
+local VERSION = "0.0.0.0.1"
+local LOG_PREFIX = "[SSCR " .. VERSION .. "]"
+local startedAt = os.clock()
+local function log(level, category, ...)
+    local fields = {string.format("%s [%s] [%s] [+%.2fs]", LOG_PREFIX, level, category, os.clock() - startedAt)}
+    for i = 1, select("#", ...) do
+        table.insert(fields, tostring(select(i, ...)))
+    end
+    local message = table.concat(fields, " ")
+    if level == "WARN" or level == "ERROR" then warn(message) else print(message) end
+end
+local function vec(v)
+    return string.format("(%.2f, %.2f, %.2f)", v.X, v.Y, v.Z)
+end
+local function objectName(obj)
+    return obj and obj:GetFullName() or "nil"
+end
+log("INFO", "BOOT", "Avatar Changer", "PlaceId=" .. tostring(game.PlaceId), "UserId=" .. tostring(player.UserId))
+
 
 if env.LocalAvatarReplicatedIdle then env.LocalAvatarReplicatedIdle:Stop() end
 if env[key] then env[key]:Stop() end
@@ -17,8 +36,10 @@ local state = {
     animationMode = "auto", animationRevision = 0
 }
 env[key] = state
+state.release = VERSION
 
 function state:ClearAvatar()
+    log("INFO", "CLEANUP", "Clearing visual model", objectName(self.model), "connections=" .. #self.avatarConnections)
     if self.unbindVisualRender then self.unbindVisualRender() self.unbindVisualRender = nil end
     for _, c in ipairs(self.avatarConnections) do c:Disconnect() end
     table.clear(self.avatarConnections)
@@ -44,6 +65,7 @@ end
 function state:Clear() self:ClearAvatar() end
 
 function state:Stop()
+    log("INFO", "STOP", "Closing interface")
     self.stopped = true
     self.version = self.version + 1
     self.selectedSnapshot = nil
@@ -76,6 +98,7 @@ local gui = create("ScreenGui", {
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 }, player:WaitForChild("PlayerGui"))
 state.gui = gui
+gui:SetAttribute("ScriptVersion", VERSION)
 
 local window = create("Frame", {
     Size = UDim2.fromOffset(300, 383), Position = UDim2.new(0.5, -150, 0.12, 0),
@@ -85,7 +108,7 @@ corner(window)
 create("UIStroke", {Color = Color3.fromRGB(66, 68, 85)}, window)
 local title = create("TextLabel", {
     Size = UDim2.new(1, -52, 0, 42), Position = UDim2.fromOffset(14, 0),
-    BackgroundTransparency = 1, Text = "Avatar Changer + Export", Active = true,
+    BackgroundTransparency = 1, Text = "Avatar Changer\n" .. VERSION, Active = true,
     Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = Color3.new(1, 1, 1),
     TextXAlignment = Enum.TextXAlignment.Left
 }, window)
@@ -134,6 +157,7 @@ local status = create("TextLabel", {
 local function setStatus(message, failed)
     if state.stopped then return end
     status.Text = message
+    log(failed and "ERROR" or "INFO", "STATUS", message)
     status.TextColor3 = failed and Color3.fromRGB(255, 130, 145)
         or Color3.fromRGB(180, 185, 200)
 end
@@ -321,6 +345,7 @@ local function loadAvatar(target)
     end
     state.version = state.version + 1
     local version = state.version
+    log("INFO", "APPLY", "request=" .. version, type(target) == "table" and ("snapshot @" .. tostring(target.Username)) or ("target=" .. target))
     state.selectedSnapshot = nil
     favoriteButton.Text = "Favorite +"
     state:ClearAvatar()
@@ -337,7 +362,9 @@ local function loadAvatar(target)
             local userId = target:match("^%d+$") and tonumber(target) or Players:GetUserIdFromNameAsync(target)
             assert(userId and userId > 0, "Invalid UserId.")
             target = Players:GetNameFromUserIdAsync(userId)
+            log("INFO", "PROFILE", "Resolved @" .. target, "id=" .. userId)
             description = Players:GetHumanoidDescriptionFromUserIdAsync(userId)
+            log("INFO", "PROFILE", "Description loaded", "accessories=" .. #description:GetAccessories(true))
             rigType = Enum.HumanoidRigType.R15
             local infoOk, info = pcall(function() return Players:GetCharacterAppearanceInfoAsync(userId) end)
             if infoOk and info.playerAvatarType == "R6" then rigType = Enum.HumanoidRigType.R6 end
@@ -348,7 +375,11 @@ local function loadAvatar(target)
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
         local root = character and character:FindFirstChild("HumanoidRootPart")
         assert(humanoid and root, "Your character is not ready.")
+        log("INFO", "REAL", "Before model creation", "rig=" .. humanoid.RigType.Name, "position=" .. vec(root.Position),
+            "velocity=" .. vec(root.AssemblyLinearVelocity), "state=" .. humanoid:GetState().Name, "hip=" .. humanoid.HipHeight)
+        log("INFO", "MODEL", "Creating rig", rigType.Name)
         model = Players:CreateHumanoidModelFromDescriptionAsync(description, rigType)
+        log("INFO", "MODEL", "Created", "descendants=" .. #model:GetDescendants())
         if cancelled() or player.Character ~= character then model:Destroy() model = nil return end
         local visualHumanoid = model:FindFirstChildOfClass("Humanoid")
         local visualRoot = model:FindFirstChild("HumanoidRootPart")
@@ -426,11 +457,13 @@ local function loadAvatar(target)
             return visited
         end
         local connected = connectedParts()
+        log("INFO", "RIG", "parts=" .. #parts, "bodyParts=" .. #bodyParts)
         local needsRepair = false
         for _, part in ipairs(bodyParts) do
             if not connected[part] then needsRepair = true break end
         end
         if needsRepair and rigType == Enum.HumanoidRigType.R15 then
+            log("WARN", "RIG", "Rebuilding body attachments")
             visualHumanoid:BuildRigFromAttachments()
             connected = connectedParts()
         end
@@ -450,7 +483,7 @@ local function loadAvatar(target)
         local skippedAccessories = {}
         local function skipAccessory(accessory, reason)
             table.insert(skippedAccessories, accessory.Name)
-            warn("[Avatar Changer] Skipping " .. accessory.Name .. ": " .. tostring(reason))
+            log("WARN", "ACCESSORY", "Skipping", accessory.Name, reason)
             for _, item in ipairs(accessory:GetDescendants()) do headParts[item] = nil end
             accessory:Destroy()
         end
@@ -547,6 +580,8 @@ local function loadAvatar(target)
         model:PivotTo(desiredRootFrame() * pivotOffset)
         model.Parent = visualFolder
         state.model = model
+        log("INFO", "MODEL", "Parented", objectName(model), "root=" .. vec(visualRoot.Position),
+            "expected=" .. vec(desiredRootFrame().Position), "real=" .. vec(root.Position))
         -- Reapply once after the rig has entered Workspace, since the engine can
         -- initialize humanoid parts and constraints when parenting the model.
         for _, object in ipairs(model:GetDescendants()) do
@@ -556,7 +591,10 @@ local function loadAvatar(target)
             if not root.Parent or not model.Parent or player.Character ~= character then return end
             local camera = workspace.CurrentCamera
             if camera and visualFolder.Parent ~= camera then visualFolder.Parent = camera end
-            if not visualRoot.Anchored then visualRoot.Anchored = true end
+            if not visualRoot.Anchored then
+                log("WARN", "PHYSICS", "Visual root lost anchor; restoring")
+                visualRoot.Anchored = true
+            end
             visualRoot.CFrame = desiredRootFrame()
         end
         local cameraRay = RaycastParams.new()
@@ -570,6 +608,7 @@ local function loadAvatar(target)
             if not camera or not humanoid.Parent then return end
             local subject = camera.CameraSubject
             if subject and subject:IsDescendantOf(model) then
+                log("WARN", "CAMERA", "Unexpected visual camera subject", objectName(subject), "restoring real humanoid")
                 camera.CameraSubject = humanoid
                 subject = humanoid
             end
@@ -601,12 +640,12 @@ local function loadAvatar(target)
                 end
                 if os.clock() - lastCameraWarning > 2 then
                     lastCameraWarning = os.clock()
-                    warn(string.format("[Avatar Changer] Camera recovery | real Y=%.2f | visual Y=%.2f | camera Y=%.2f | floor Y=%.2f",
+                    log("WARN", "CAMERA", string.format("Camera recovery | real Y=%.2f | visual Y=%.2f | camera Y=%.2f | floor Y=%.2f",
                         root.Position.Y, visualRoot.Position.Y, position.Y, floor.Position.Y))
                 end
             end
         end
-        print(string.format("[Avatar Changer] Camera isolation v3 | real=%s | visual=%s | height %.2f / %.2f | offset %.2f",
+        log("INFO", "HEIGHT", string.format("Camera isolation v3 | real=%s | visual=%s | height %.2f / %.2f | offset %.2f",
             tostring(humanoid.RigType), tostring(visualHumanoid.RigType), originalHeight, visualHeight, baseOffset))
         connect(model.DescendantAdded, function(object)
             if object:IsA("BasePart") then
@@ -632,17 +671,18 @@ local function loadAvatar(target)
                 track.Looped = name ~= "jump"
                 track.Priority = name == "idle" and Enum.AnimationPriority.Idle or Enum.AnimationPriority.Movement
                 state.tracks[name] = track
+                log("INFO", "ANIMATION", "Track loaded", name, animationIds[name])
                 return track
             end
             failedAnimations[name] = true
             animation:Destroy()
-            warn("Unable to load animation " .. name .. ": " .. tostring(track))
+            log("WARN", "ANIMATION", "Load failed", name, animationIds[name], track)
             return nil
         end
         getTrack("idle")
         -- Do not load or play animations on the real character.
         -- All custom animation tracks are confined to the visual rig.
-        local sharedStatus = "Local only | camera fix v3"
+        local sharedStatus = "Local only | " .. VERSION
         local currentAnimation
         local function play(name, speed)
             local track = getTrack(name)
@@ -652,6 +692,7 @@ local function loadAvatar(target)
                 local previous = currentAnimation and state.tracks[currentAnimation]
                 if previous then previous:Stop(0.15) end
                 currentAnimation = name
+                log("INFO", "ANIMATION", "Playing", name, "id=" .. tostring(animationIds[name]))
                 track:Play(0.15)
             elseif track.Looped and not track.IsPlaying then track:Play(0.15) end
             local desiredSpeed = speed or 1
@@ -669,7 +710,16 @@ local function loadAvatar(target)
             end
         end
         for _, object in ipairs(character:GetDescendants()) do hide(object) end
+        local hiddenCount = 0
+        for _ in pairs(state.hidden) do hiddenCount = hiddenCount + 1 end
+        log("INFO", "VISIBILITY", "Original character hidden locally", "objects=" .. hiddenCount)
         connect(character.DescendantAdded, hide, true)
+        connect(humanoid.StateChanged, function(old, new)
+            log("INFO", "HUMANOID", old.Name .. " -> " .. new.Name, "real=" .. vec(root.Position), "velocity=" .. vec(root.AssemblyLinearVelocity))
+        end, true)
+        connect(humanoid.Died, function()
+            log("WARN", "HUMANOID", "Real character died", "real=" .. vec(root.Position))
+        end, true)
         connect(RunService.PreSimulation, followCharacter, true)
         -- Run the camera guard strictly after Roblox's native camera update.
         local renderName = "LocalAvatarVisualCamera_" .. HttpService:GenerateGUID(false)
@@ -687,6 +737,8 @@ local function loadAvatar(target)
         local lastFirstPerson, elapsed, lastRevision = nil, 0, -1
         local lastDiagnostic = 0
         local lastRootY = root.Position.Y
+        local lastState, lastSubject
+        local diagnosticStart = os.clock()
         connect(RunService.PreRender, function(dt)
             if not root.Parent or not model.Parent or player.Character ~= character then return end
             local movementState = humanoid:GetState()
@@ -701,15 +753,25 @@ local function loadAvatar(target)
             elapsed = elapsed + dt
             if elapsed < 1 / 20 and lastRevision == state.animationRevision then return end
             elapsed = 0
-            if os.clock() - lastDiagnostic > 1 then
-                lastDiagnostic = os.clock()
-                local expectedY = desiredRootFrame().Position.Y
-                if math.abs(visualRoot.Position.Y - expectedY) > 1 or math.abs(root.Position.Y - lastRootY) > 4 then
-                    warn(string.format("[Avatar Changer] Motion diagnostic | real Y=%.2f | previous Y=%.2f | visual Y=%.2f | expected Y=%.2f | camera Y=%.2f | state=%s",
-                        root.Position.Y, lastRootY, visualRoot.Position.Y, expectedY,
-                        camera and camera.CFrame.Position.Y or 0, tostring(movementState)))
-                end
-                lastRootY = root.Position.Y
+            local now = os.clock()
+            local expected = desiredRootFrame().Position
+            local drift = (visualRoot.Position - expected).Magnitude
+            local subject = camera and camera.CameraSubject
+            local unusual = drift > 1 or math.abs(root.Position.Y - lastRootY) > 4
+            local interval = now - diagnosticStart < 15 and 0.5 or 2
+            if now - lastDiagnostic >= interval or ((unusual or subject ~= lastSubject) and now - lastDiagnostic >= 0.25) then
+                lastDiagnostic = now
+                local camType = camera and camera.CameraType.Name or "nil"
+                log(unusual and "WARN" or "INFO", "MOTION",
+                    "real=" .. vec(root.Position), "visual=" .. vec(visualRoot.Position),
+                    "expected=" .. vec(expected), "drift=" .. string.format("%.2f", drift),
+                    "velocity=" .. vec(root.AssemblyLinearVelocity), "visualVelocity=" .. vec(visualRoot.AssemblyLinearVelocity),
+                    "state=" .. movementState.Name, "floor=" .. humanoid.FloorMaterial.Name,
+                    "health=" .. humanoid.Health, "visualAnchored=" .. tostring(visualRoot.Anchored),
+                    "realAnchored=" .. tostring(root.Anchored), "cameraType=" .. camType,
+                    "camera=" .. (camera and vec(camera.CFrame.Position) or "nil"),
+                    "subject=" .. objectName(subject), "animation=" .. tostring(currentAnimation))
+                lastRootY, lastSubject, lastState = root.Position.Y, subject, movementState
             end
             if lastRevision ~= state.animationRevision then
                 lastRevision = state.animationRevision
@@ -754,7 +816,7 @@ local function loadAvatar(target)
             state.selectedSnapshot = nil
             setStatus(tostring(err):match("[^\n]+$") or "Loading failed.", true)
         end
-        warn("Avatar changer: " .. tostring(err))
+        log("ERROR", "APPLY", err)
     end
 end
 
@@ -1143,6 +1205,7 @@ connect(saveButton.Activated, function()
     else showText("Copy and save as .lua", scriptText) setStatus("Save failed. Export opened for copying.", true) warn(tostring(err)) end
 end)
 connect(player.CharacterAdded, function(character)
+    log("INFO", "RESPAWN", objectName(character))
     local snapshot = state.selectedSnapshot
     state.version = state.version + 1
     local version = state.version
@@ -1156,6 +1219,7 @@ connect(player.CharacterAdded, function(character)
         end)
     end
 end)
+log("INFO", "READY", "UI loaded; F9 console diagnostics enabled")
 if INITIAL_SNAPSHOT then
     task.spawn(function()
         local character = player.Character or player.CharacterAdded:Wait()
